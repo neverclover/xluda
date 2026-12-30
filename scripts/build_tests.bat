@@ -2,6 +2,7 @@
 setlocal enabledelayedexpansion
 
 for %%I in ("%~dp0..") do set "REPO=%%~fI"
+if not defined CUDA_A770_BUILD_ROOT if defined CUDA_A770_TESTBED set "CUDA_A770_BUILD_ROOT=%CUDA_A770_TESTBED%\build"
 if not defined CUDA_A770_BUILD_ROOT set "CUDA_A770_BUILD_ROOT=%REPO%\build"
 set "SRC=%REPO%\tests\c_suite"
 set "OUT=%CUDA_A770_BUILD_ROOT%\bin\Release"
@@ -16,7 +17,7 @@ if errorlevel 1 ( echo [FAIL] vcvars64 & exit /b 1 )
 set "FLAGS=/nologo /O2 /std:c++20 /EHsc /MD /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I"%INC%""
 
 set "OBJLIB=%CUDA_A770_BUILD_ROOT%\obj"
-for %%T in (test_nvml test_driver_runtime test_ptx_suite test_cublas test_cudnn test_cufft_curand_nvrtc) do (
+for %%T in (test_nvml test_driver_runtime test_ptx_suite test_cublas test_cudnn test_cufft_curand_nvrtc test_graph_replay) do (
     if exist "%SRC%\%%T.cpp" (
         echo === Compiling %%T ===
         cl %FLAGS% "%SRC%\%%T.cpp" /Fo:"%OBJ%\%%T.obj" /Fe:"%OUT%\%%T.exe"

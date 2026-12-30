@@ -4,7 +4,8 @@
     terminal integration into %LOCALAPPDATA%\cuda-a770.
 
 .DESCRIPTION
-    - Copies the 21 runtime DLLs/EXEs (no test_*.exe) into %LOCALAPPDATA%\cuda-a770\bin.
+    - Copies the 32 runtime DLLs/EXEs (no test_*.exe) into %LOCALAPPDATA%\cuda-a770\bin.
+    - Mirrors test/python/include suite sources into the install root for self-contained tests.
     - Creates strictly ASCII-only .cmd wrappers in %LOCALAPPDATA%\cuda-a770\cli (zero DLLs).
     - Generates %LOCALAPPDATA%\cuda-a770\profile.ps1 for opt-in session activation
       (cuda-a770-on / cuda-a770-off / cuda-a770-status).
@@ -14,16 +15,36 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$SourceBinDir = $(if ($env:CUDA_A770_BUILD_ROOT) { Join-Path $env:CUDA_A770_BUILD_ROOT "bin\Release" } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path "build\bin\Release" }),
+    [string]$SourceBinDir = "",
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA "cuda-a770"),
     [string]$VenvPython = $(if ($env:CUDA_A770_PYTHON) { $env:CUDA_A770_PYTHON } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path ".venv\Scripts\python.exe" }),
     [string]$CacheDir = $(if ($env:CUDA_A770_CACHE_DIR) { $env:CUDA_A770_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA "cuda-a770\cache\ptx" }),
     [string]$HfHome = $(if ($env:HF_HOME) { $env:HF_HOME } else { Join-Path $env:LOCALAPPDATA "cuda-a770\hf_cache" }),
     [string]$OneApiRoot = "C:\Program Files (x86)\Intel\oneAPI",
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$TestbedRoot = $env:CUDA_A770_TESTBED
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $TestbedRoot) { $TestbedRoot = $env:CUDA_A770_TESTBED }
+if (-not $SourceBinDir) {
+    if ($env:CUDA_A770_BUILD_ROOT) {
+        $SourceBinDir = Join-Path $env:CUDA_A770_BUILD_ROOT "bin\Release"
+    } elseif ($TestbedRoot) {
+        $SourceBinDir = Join-Path $TestbedRoot "build\bin\Release"
+    } else {
+        $SourceBinDir = Join-Path $RepoRoot "build\bin\Release"
+    }
+}
+$SourceBinDir = [System.IO.Path]::GetFullPath($SourceBinDir).TrimEnd('\')
+if (-not $TestbedRoot -and ($SourceBinDir -match '(?i)\\build\\bin\\Release$')) {
+    $SourceDirObj = Get-Item -LiteralPath $SourceBinDir
+    if ($SourceDirObj.Parent -and $SourceDirObj.Parent.Parent -and $SourceDirObj.Parent.Parent.Parent) {
+        $TestbedRoot = $SourceDirObj.Parent.Parent.Parent.FullName
+    }
+}
+if ($TestbedRoot) { $TestbedRoot = $TestbedRoot.TrimEnd('\') }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $uninstallSource = Join-Path $scriptDir "uninstall-terminal.ps1"
@@ -87,6 +108,39 @@ foreach ($f in $runtimeFiles) {
 }
 Write-Host "[deploy] Copied $copiedCount runtime binaries to $binDir" -ForegroundColor Cyan
 
+# 1b. Mirror suite sources into InstallRoot so cuda-a770-test works even if source checkout moves
+foreach ($sub in @("tests", "python", "include")) {
+    $srcSub = Join-Path $RepoRoot $sub
+    if (Test-Path -LiteralPath $srcSub) {
+        $dstSub = Join-Path $InstallRoot $sub
+        New-Item -ItemType Directory -Force -Path $dstSub | Out-Null
+        $srcSubFull = [System.IO.Path]::GetFullPath($srcSub).TrimEnd('\')
+        Get-ChildItem -LiteralPath $srcSub -Recurse -File | Where-Object {
+            $_.FullName -notmatch '[\\/]__pycache__[\\/]' -and $_.Extension -ne '.pyc'
+        } | ForEach-Object {
+            $rel = $_.FullName.Substring($srcSubFull.Length).TrimStart('\')
+            $destFile = Join-Path $dstSub $rel
+            $destDir = Split-Path -Parent $destFile
+            if (-not (Test-Path -LiteralPath $destDir)) {
+                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+            }
+            Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
+        }
+    }
+}
+$installScriptsDir = Join-Path $InstallRoot "scripts"
+New-Item -ItemType Directory -Force -Path $installScriptsDir | Out-Null
+foreach ($sName in @("deploy-terminal.ps1", "uninstall-terminal.ps1")) {
+    $sPath = Join-Path $scriptDir $sName
+    if (Test-Path -LiteralPath $sPath) {
+        Copy-Item -LiteralPath $sPath -Destination (Join-Path $installScriptsDir $sName) -Force
+    }
+}
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+if ($TestbedRoot) {
+    [System.IO.File]::WriteAllText((Join-Path $InstallRoot "testbed.txt"), $TestbedRoot, $utf8NoBom)
+}
+
 # Ensure no stray DLLs live in cliDir
 Get-ChildItem -Path $cliDir -Filter "*.dll" -ErrorAction SilentlyContinue | Remove-Item -Force
 
@@ -131,13 +185,15 @@ $pythonCmd = @"
 @echo off
 setlocal
 set "CUDA_A770_BIN_DIR=$binDir"
+set "CUDA_A770_TESTBED=$TestbedRoot"
 set "CUDA_A770_AUTO_ENABLE=1"
 if not defined CUDA_A770_CACHE_DIR set "CUDA_A770_CACHE_DIR=$CacheDir"
 set "ZES_ENABLE_SYSMAN=1"
 set "UR_L0_USE_IMMEDIATE_COMMANDLISTS=1"
 set "PYTHONUTF8=1"
 if not defined HF_HOME set "HF_HOME=$HfHome"
-set "PATH=%PATH%;$oneApiPathTail;$binDir"
+if defined PYTHONPATH (set "PYTHONPATH=$InstallRoot\python;%PYTHONPATH%") else (set "PYTHONPATH=$InstallRoot\python")
+set "PATH=$binDir;%PATH%;$oneApiPathTail"
 "$VenvPython" -X utf8 %*
 exit /b %ERRORLEVEL%
 "@
@@ -170,10 +226,10 @@ exit /b %ERRORLEVEL%
 "@
 [System.IO.File]::WriteAllText((Join-Path $cliDir "cuda-a770-uninstall.cmd"), ($uninstallCmd -replace "`r?`n", "`r`n") + "`r`n", $ascii)
 
-$testSuiteScript = Join-Path $RepoRoot "tests\compat_suite\run_compat_suite.py"
+$testSuiteScript = Join-Path $InstallRoot "tests\compat_suite\run_compat_suite.py"
 $testCmd = @"
 @echo off
-call "%~dp0cuda-a770-python.cmd" "$testSuiteScript" %*
+call "%~dp0cuda-a770-python.cmd" "$testSuiteScript" --install-root "$InstallRoot" %*
 exit /b %ERRORLEVEL%
 "@
 [System.IO.File]::WriteAllText((Join-Path $cliDir "cuda-a770-test.cmd"), ($testCmd -replace "`r?`n", "`r`n") + "`r`n", $ascii)
@@ -189,6 +245,7 @@ $profilePs1 = @"
 
 `$script:_CUDA_A770_ROOT = '$InstallRoot'
 `$script:_CUDA_A770_BIN  = '$binDir'
+`$script:_CUDA_A770_TESTBED = '$TestbedRoot'
 `$script:_CUDA_A770_CLI  = '$cliDir'
 `$script:_CUDA_A770_VENV_SCRIPTS = '$venvScripts'
 `$script:_CUDA_A770_VENV_PYTHON  = '$VenvPython'
@@ -199,6 +256,7 @@ $oneApiArrayLiteral
 )
 `$script:_CUDA_A770_ENV_KEYS = @(
     'CUDA_A770_BIN_DIR',
+    'CUDA_A770_TESTBED',
     'CUDA_A770_AUTO_ENABLE',
     'CUDA_A770_CACHE_DIR',
     'CUDA_A770_SPOOF_NAME',
@@ -251,6 +309,7 @@ function global:cuda-a770-on {
     `$env:PATH = (`$prepend + `$existing + `$tail) -join ';'
 
     `$env:CUDA_A770_BIN_DIR = `$script:_CUDA_A770_BIN
+    if (`$script:_CUDA_A770_TESTBED) { `$env:CUDA_A770_TESTBED = `$script:_CUDA_A770_TESTBED }
     `$env:CUDA_A770_AUTO_ENABLE = '1'
     if (-not `$env:CUDA_A770_CACHE_DIR) {
         `$env:CUDA_A770_CACHE_DIR = `$script:_CUDA_A770_CACHE_DIR
@@ -333,7 +392,6 @@ function global:cuda-a770-status {
 }
 "@
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($profileSnippetPath, $profilePs1, $utf8NoBom)
 Write-Host "[deploy] Wrote $profileSnippetPath" -ForegroundColor Cyan
 
