@@ -1670,7 +1670,11 @@ inline a770_stream_t resolve_stream(Runtime& rt, a770_stream_t stream, int fallb
             if (it != g_stream_aliases.end()) resolved = it->second;
         }
         tls_cache = {stream, resolved, ep};
-        return resolved;
+        uintptr_t rv = reinterpret_cast<uintptr_t>(resolved);
+        if (rv != 1 && rv != 2) {
+            return resolved;
+        }
+        /* CUDA reserved handles 1 (legacy default) and 2 (per-thread) without explicit alias */
     }
     int didx = fallback_dev >= 0 ? fallback_dev : rt.current_device_index();
     DeviceState* dev = rt.get_device(didx);
@@ -3329,6 +3333,49 @@ A770_CORE_API int a770_kernel_launch(
                   kernel->name, grid_x, grid_y, grid_z, num_args, (unsigned)lres);
     }
     return ze_to_status(lres);
+}
+
+A770_CORE_API int a770_stream_record_on_ring(
+    a770_stream_t stream, uint32_t expected_cmds,
+    a770_l0_record_fn fn, void* user_data) {
+    if (!fn || expected_cmds == 0) return CUDA_ERROR_INVALID_VALUE;
+    auto& rt = Runtime::instance();
+    int rc = rt.ensure_init();
+    if (rc != CUDA_SUCCESS) return rc;
+    a770_stream_t s = resolve_stream(rt, stream);
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+
+    s->drain_sycl_before_ring();
+    std::lock_guard<std::mutex> lk(s->ring_mu);
+    if (s->use_batch_ring && s->pending_cmds > 0 &&
+        static_cast<uint64_t>(s->pending_cmds) + expected_cmds > s->batch_limit) {
+        ze_result_t fr = s->flush_ring_locked();
+        if (fr != ZE_RESULT_SUCCESS) return ze_to_status(fr);
+    }
+    ze_command_list_handle_t cl = nullptr;
+    ze_result_t pres = s->prepare_append_locked(cl);
+    if (pres != ZE_RESULT_SUCCESS) return ze_to_status(pres);
+
+    int added = 0;
+    try {
+        added = fn(reinterpret_cast<void*>(cl), user_data);
+    } catch (...) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (added <= 0) {
+        return (added == 0) ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+    }
+
+    if (s->use_batch_ring) {
+        s->pending_cmds += static_cast<uint32_t>(added);
+        if (s->pending_cmds >= s->batch_limit) {
+            ze_result_t fr = s->flush_ring_locked();
+            if (fr != ZE_RESULT_SUCCESS) return ze_to_status(fr);
+        } else {
+            s->update_active_flag_locked();
+        }
+    }
+    return CUDA_SUCCESS;
 }
 
 /* Pre-recorded Level Zero graphs */

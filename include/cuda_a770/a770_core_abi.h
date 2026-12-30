@@ -204,6 +204,24 @@ A770_CORE_API int a770_graph_exec_create(int device_index, const a770_l0_graph_n
 A770_CORE_API int a770_graph_exec_launch(a770_graph_exec_t exec, a770_stream_t stream);
 A770_CORE_API int a770_graph_exec_destroy(a770_graph_exec_t exec);
 
+/*
+ * Append custom Level Zero commands directly into a stream's ring batch while the
+ * core holds stream bookkeeping locks.
+ *
+ * Contract for the callback:
+ *  - May ONLY call Level Zero append APIs (zeCommandListAppend*), never any a770_* API
+ *    (re-acquiring ring_mu would deadlock) and never host-blocking waits.
+ *  - Must return the number of kernel/copy commands appended (>= 0), or < 0 on error.
+ *  - Argument pointers captured by Level Zero are snapshotted by AppendLaunchKernel,
+ *    so stack-resident argument values in the caller are safe.
+ * expected_cmds: estimated upper bound of commands the callback will append, used by
+ * the core to flush the current ring slot first if it would exceed batch_limit.
+ */
+typedef int (*a770_l0_record_fn)(void* command_list, void* user_data);
+A770_CORE_API int a770_stream_record_on_ring(
+    a770_stream_t stream, uint32_t expected_cmds,
+    a770_l0_record_fn fn, void* user_data);
+
 #ifdef __cplusplus
 }
 #endif
