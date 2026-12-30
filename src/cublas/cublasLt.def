@@ -1,0 +1,27 @@
+LIBRARY cublasLt64_12
+EXPORTS
+    cublasLtCreate
+    cublasLtDestroy
+    cublasLtGetVersion
+    cublasLtGetProperty
+    cublasLtMatmulDescCreate
+    cublasLtMatmulDescDestroy
+    cublasLtMatmulDescSetAttribute
+    cublasLtMatmulDescGetAttribute
+    cublasLtMatrixLayoutCreate
+    cublasLtMatrixLayoutDestroy
+    cublasLtMatrixLayoutSetAttribute
+    cublasLtMatrixLayoutGetAttribute
+    cublasLtMatmulPreferenceCreate
+    cublasLtMatmulPreferenceDestroy
+    cublasLtMatmulPreferenceSetAttribute
+    cublasLtMatmulPreferenceGetAttribute
+    cublasLtMatmulAlgoGetHeuristic
+    cublasLtMatmulAlgoCheck
+    cublasLtMatmulAlgoInit
+    cublasLtMatmulAlgoConfigSetAttribute
+    cublasLtMatrixTransformDescCreate
+    cublasLtMatrixTransformDescDestroy
+    cublasLtMatrixTransformDescSetAttribute
+    cublasLtMatrixTransform
+    cublasLtMatmul

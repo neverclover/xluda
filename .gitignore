@@ -1,0 +1,45 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+*.egg
+
+# Build outputs & binaries
+build/
+.testbed/
+.venv/
+venvs/
+results/
+cache/
+hf_cache/
+*.dll
+*.exe
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.a770bin
+
+# Models, data, generated media & logs
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.log
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

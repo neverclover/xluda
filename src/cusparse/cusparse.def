@@ -1,0 +1,149 @@
+LIBRARY cusparse64_12
+EXPORTS
+    ; --- Context / Stream / Version / Error / PointerMode ---
+    cusparseCreate
+    cusparseDestroy
+    cusparseSetStream
+    cusparseGetStream
+    cusparseGetVersion
+    cusparseGetProperty
+    cusparseGetErrorName
+    cusparseGetErrorString
+    cusparseSetPointerMode
+    cusparseGetPointerMode
+
+    ; --- Legacy Matrix Descriptor ---
+    cusparseCreateMatDescr
+    cusparseDestroyMatDescr
+    cusparseSetMatType
+    cusparseGetMatType
+    cusparseSetMatFillMode
+    cusparseGetMatFillMode
+    cusparseSetMatDiagType
+    cusparseGetMatDiagType
+    cusparseSetMatIndexBase
+    cusparseGetMatIndexBase
+
+    ; --- Generic Sparse & Dense Descriptors ---
+    cusparseCreateCsr
+    cusparseCreateCsc
+    cusparseCreateCoo
+    cusparseCreateBlockedEll
+    cusparseDestroySpMat
+    cusparseCsrSetPointers
+    cusparseCsrSetStridedBatch
+    cusparseSpMatGetSize
+    cusparseSpMatGetFormat
+    cusparseSpMatSetAttribute
+    cusparseSpMatGetAttribute
+    cusparseCreateDnVec
+    cusparseDestroyDnVec
+    cusparseDnVecGetValues
+    cusparseDnVecSetValues
+    cusparseCreateDnMat
+    cusparseDestroyDnMat
+    cusparseDnMatSetStridedBatch
+    cusparseDnMatGetValues
+    cusparseDnMatSetValues
+
+    ; --- Generic SpMV / SpMM ---
+    cusparseSpMV_bufferSize
+    cusparseSpMV
+    cusparseSpMM_bufferSize
+    cusparseSpMM
+
+    ; --- Generic SpSV ---
+    cusparseSpSV_createDescr
+    cusparseSpSV_destroyDescr
+    cusparseSpSV_bufferSize
+    cusparseSpSV_analysis
+    cusparseSpSV_solve
+
+    ; --- Generic SpSM ---
+    cusparseSpSM_createDescr
+    cusparseSpSM_destroyDescr
+    cusparseSpSM_bufferSize
+    cusparseSpSM_analysis
+    cusparseSpSM_solve
+
+    ; --- Generic SDDMM ---
+    cusparseSDDMM_bufferSize
+    cusparseSDDMM_preprocess
+    cusparseSDDMM
+
+    ; --- Generic SpGEMM ---
+    cusparseSpGEMM_createDescr
+    cusparseSpGEMM_destroyDescr
+    cusparseSpGEMM_workEstimation
+    cusparseSpGEMM_compute
+    cusparseSpGEMM_copy
+
+    ; --- Generic Sparse <-> Dense ---
+    cusparseSparseToDense_bufferSize
+    cusparseSparseToDense
+    cusparseDenseToSparse_bufferSize
+    cusparseDenseToSparse
+
+    ; --- Format Conversion & Sorting ---
+    cusparseXcoo2csr
+    cusparseXcsr2coo
+    cusparseCreateIdentityPermutation
+    cusparseXcoosort_bufferSizeExt
+    cusparseXcoosortByRow
+    cusparseXcsrsort_bufferSizeExt
+    cusparseXcsrsort
+
+    ; --- Legacy CSR GEAM2 ---
+    cusparseXcsrgeam2Nnz
+    cusparseScsrgeam2_bufferSizeExt
+    cusparseScsrgeam2
+    cusparseDcsrgeam2_bufferSizeExt
+    cusparseDcsrgeam2
+    cusparseCcsrgeam2_bufferSizeExt
+    cusparseCcsrgeam2
+    cusparseZcsrgeam2_bufferSizeExt
+    cusparseZcsrgeam2
+
+    ; --- Legacy BSR MV / MM ---
+    cusparseSbsrmv
+    cusparseDbsrmv
+    cusparseCbsrmv
+    cusparseZbsrmv
+    cusparseSbsrmm
+    cusparseDbsrmm
+    cusparseCbsrmm
+    cusparseZbsrmm
+
+    ; --- Legacy BSR SV2 ---
+    cusparseCreateBsrsv2Info
+    cusparseDestroyBsrsv2Info
+    cusparseXbsrsv2_zeroPivot
+    cusparseSbsrsv2_bufferSize
+    cusparseDbsrsv2_bufferSize
+    cusparseCbsrsv2_bufferSize
+    cusparseZbsrsv2_bufferSize
+    cusparseSbsrsv2_analysis
+    cusparseDbsrsv2_analysis
+    cusparseCbsrsv2_analysis
+    cusparseZbsrsv2_analysis
+    cusparseSbsrsv2_solve
+    cusparseDbsrsv2_solve
+    cusparseCbsrsv2_solve
+    cusparseZbsrsv2_solve
+
+    ; --- Legacy BSR SM2 ---
+    cusparseCreateBsrsm2Info
+    cusparseDestroyBsrsm2Info
+    cusparseXbsrsm2_zeroPivot
+    cusparseSbsrsm2_bufferSize
+    cusparseDbsrsm2_bufferSize
+    cusparseCbsrsm2_bufferSize
+    cusparseZbsrsm2_bufferSize
+    cusparseSbsrsm2_analysis
+    cusparseDbsrsm2_analysis
+    cusparseCbsrsm2_analysis
+    cusparseZbsrsm2_analysis
+    cusparseSbsrsm2_solve
+    cusparseDbsrsm2_solve
+    cusparseCbsrsm2_solve
+    cusparseZbsrsm2_solve

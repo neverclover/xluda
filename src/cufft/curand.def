@@ -1,0 +1,21 @@
+LIBRARY curand64_10
+EXPORTS
+    curandCreateGenerator
+    curandCreateGeneratorHost
+    curandDestroyGenerator
+    curandGetVersion
+    curandGetProperty
+    curandSetStream
+    curandSetPseudoRandomGeneratorSeed
+    curandSetGeneratorOffset
+    curandSetGeneratorOrdering
+    curandGenerate
+    curandGenerateLongLong
+    curandGenerateUniform
+    curandGenerateUniformDouble
+    curandGenerateNormal
+    curandGenerateNormalDouble
+    curandGenerateLogNormal
+    curandGenerateLogNormalDouble
+    curandGeneratePoisson
+    curandGenerateSeeds

@@ -1,0 +1,17 @@
+LIBRARY nvrtc64_120_0
+EXPORTS
+    nvrtcVersion
+    nvrtcGetErrorString
+    nvrtcCreateProgram
+    nvrtcDestroyProgram
+    nvrtcCompileProgram
+    nvrtcGetPTXSize
+    nvrtcGetPTX
+    nvrtcGetCUBINSize
+    nvrtcGetCUBIN
+    nvrtcGetProgramLogSize
+    nvrtcGetProgramLog
+    nvrtcAddNameExpression
+    nvrtcGetLoweredName
+    nvrtcGetNumSupportedArchs
+    nvrtcGetSupportedArchs

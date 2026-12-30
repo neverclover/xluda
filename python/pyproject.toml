@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda-a770"
+version = "0.1.0"
+description = "Layer B transparent Python CUDA -> Intel Arc A770 PyTorch XPU daily-driver compatibility and performance shim"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "cuda-a770"}]
+dependencies = []
+
+[project.scripts]
+cuda-a770-install = "cuda_a770.sitecustomize_installer:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cuda_a770*"]

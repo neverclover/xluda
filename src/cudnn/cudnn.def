@@ -1,0 +1,209 @@
+LIBRARY cudnn64_9
+EXPORTS
+    ; Version, lifecycle & diagnostics
+    cudnnGetVersion
+    cudnnGetMaxDeviceVersion
+    cudnnGetCudartVersion
+    cudnnGetErrorString
+    cudnnGetLastErrorString
+    cudnnGetProperty
+    cudnnOpsInferVersionCheck
+    cudnnCreate
+    cudnnDestroy
+    cudnnSetStream
+    cudnnGetStream
+    cudnnSetCallback
+    cudnnGetCallback
+
+    ; Tensor descriptors
+    cudnnCreateTensorDescriptor
+    cudnnDestroyTensorDescriptor
+    cudnnSetTensor4dDescriptor
+    cudnnSetTensor4dDescriptorEx
+    cudnnSetTensorNdDescriptor
+    cudnnSetTensorNdDescriptorEx
+    cudnnGetTensor4dDescriptor
+    cudnnGetTensorNdDescriptor
+    cudnnGetTensorSizeInBytes
+
+    ; Filter descriptors
+    cudnnCreateFilterDescriptor
+    cudnnDestroyFilterDescriptor
+    cudnnSetFilter4dDescriptor
+    cudnnSetFilterNdDescriptor
+    cudnnGetFilter4dDescriptor
+    cudnnGetFilterNdDescriptor
+    cudnnGetFilterSizeInBytes
+
+    ; Convolution descriptors
+    cudnnCreateConvolutionDescriptor
+    cudnnDestroyConvolutionDescriptor
+    cudnnSetConvolution2dDescriptor
+    cudnnGetConvolution2dDescriptor
+    cudnnSetConvolutionNdDescriptor
+    cudnnGetConvolutionNdDescriptor
+    cudnnSetConvolutionGroupCount
+    cudnnGetConvolutionGroupCount
+    cudnnSetConvolutionMathType
+    cudnnGetConvolutionMathType
+    cudnnSetConvolutionReorderType
+    cudnnGetConvolutionReorderType
+    cudnnGetConvolution2dForwardOutputDim
+    cudnnGetConvolutionNdForwardOutputDim
+
+    ; Activation descriptors
+    cudnnCreateActivationDescriptor
+    cudnnDestroyActivationDescriptor
+    cudnnSetActivationDescriptor
+    cudnnGetActivationDescriptor
+
+    ; Pooling descriptors
+    cudnnCreatePoolingDescriptor
+    cudnnDestroyPoolingDescriptor
+    cudnnSetPooling2dDescriptor
+    cudnnGetPooling2dDescriptor
+    cudnnSetPoolingNdDescriptor
+    cudnnGetPoolingNdDescriptor
+    cudnnGetPooling2dForwardOutputDim
+    cudnnGetPoolingNdForwardOutputDim
+
+    ; Convolution algorithms & execution
+    cudnnGetConvolutionForwardAlgorithmMaxCount
+    cudnnGetConvolutionBackwardDataAlgorithmMaxCount
+    cudnnGetConvolutionBackwardFilterAlgorithmMaxCount
+    cudnnGetConvolutionForwardWorkspaceSize
+    cudnnGetConvolutionForwardAlgorithm_v7
+    cudnnFindConvolutionForwardAlgorithm
+    cudnnFindConvolutionForwardAlgorithmEx
+    cudnnGetConvolutionBackwardDataWorkspaceSize
+    cudnnGetConvolutionBackwardDataAlgorithm_v7
+    cudnnFindConvolutionBackwardDataAlgorithm
+    cudnnFindConvolutionBackwardDataAlgorithmEx
+    cudnnGetConvolutionBackwardFilterWorkspaceSize
+    cudnnGetConvolutionBackwardFilterAlgorithm_v7
+    cudnnFindConvolutionBackwardFilterAlgorithm
+    cudnnFindConvolutionBackwardFilterAlgorithmEx
+    cudnnConvolutionForward
+    cudnnConvolutionBiasActivationForward
+    cudnnConvolutionBackwardData
+    cudnnConvolutionBackwardFilter
+
+    ; Batch normalization
+    cudnnDeriveBNTensorDescriptor
+    cudnnBatchNormalizationForwardInference
+    cudnnBatchNormalizationForwardTraining
+    cudnnBatchNormalizationBackward
+    cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize
+    cudnnGetBatchNormalizationBackwardExWorkspaceSize
+    cudnnGetBatchNormalizationTrainingExReserveSpaceSize
+    cudnnBatchNormalizationForwardTrainingEx
+    cudnnBatchNormalizationBackwardEx
+
+    ; Activation, pooling & softmax execution
+    cudnnActivationForward
+    cudnnActivationBackward
+    cudnnPoolingForward
+    cudnnPoolingBackward
+    cudnnSoftmaxForward
+    cudnnSoftmaxBackward
+
+    ; Tensor elementwise ops
+    cudnnAddTensor
+    cudnnScaleTensor
+    cudnnSetTensor
+    cudnnTransformTensor
+    cudnnCreateOpTensorDescriptor
+    cudnnDestroyOpTensorDescriptor
+    cudnnSetOpTensorDescriptor
+    cudnnGetOpTensorDescriptor
+    cudnnOpTensor
+
+    ; Dropout stubs
+    cudnnCreateDropoutDescriptor
+    cudnnDestroyDropoutDescriptor
+    cudnnDropoutGetStatesSize
+    cudnnDropoutGetReserveSpaceSize
+    cudnnSetDropoutDescriptor
+    cudnnRestoreDropoutDescriptor
+    cudnnGetDropoutDescriptor
+    cudnnDropoutForward
+    cudnnDropoutBackward
+
+    ; ReduceTensor stubs
+    cudnnCreateReduceTensorDescriptor
+    cudnnDestroyReduceTensorDescriptor
+    cudnnSetReduceTensorDescriptor
+    cudnnGetReduceTensorDescriptor
+    cudnnGetReductionIndicesSize
+    cudnnGetReductionWorkspaceSize
+    cudnnReduceTensor
+
+    ; Norm / LRN stubs
+    cudnnDeriveNormTensorDescriptor
+    cudnnCreateLRNDescriptor
+    cudnnDestroyLRNDescriptor
+    cudnnSetLRNDescriptor
+    cudnnGetLRNDescriptor
+    cudnnLRNCrossChannelForward
+    cudnnLRNCrossChannelBackward
+    cudnnNormalizationForwardInference
+    cudnnNormalizationForwardTraining
+    cudnnNormalizationBackward
+
+    ; Spatial Transformer stubs
+    cudnnCreateSpatialTransformerDescriptor
+    cudnnDestroySpatialTransformerDescriptor
+    cudnnSetSpatialTransformerNdDescriptor
+    cudnnSpatialTfGridGeneratorForward
+    cudnnSpatialTfGridGeneratorBackward
+    cudnnSpatialTfSamplerForward
+    cudnnSpatialTfSamplerBackward
+
+    ; RNN stubs
+    cudnnCreateRNNDescriptor
+    cudnnDestroyRNNDescriptor
+    cudnnSetRNNDescriptor_v8
+    cudnnGetRNNWeightSpaceSize
+    cudnnGetRNNTempSpaceSizes
+    cudnnGetRNNWeightParams
+    cudnnRNNForward
+    cudnnRNNBackwardData_v8
+    cudnnRNNBackwardWeights_v8
+    cudnnCreateRNNDataDescriptor
+    cudnnDestroyRNNDataDescriptor
+    cudnnSetRNNDataDescriptor
+
+    ; Tensor transform & FusedOps stubs
+    cudnnCreateTensorTransformDescriptor
+    cudnnDestroyTensorTransformDescriptor
+    cudnnSetTensorTransformDescriptor
+    cudnnCreateFusedOpsConstParamPack
+    cudnnDestroyFusedOpsConstParamPack
+    cudnnSetFusedOpsConstParamPackAttribute
+    cudnnCreateFusedOpsVariantParamPack
+    cudnnDestroyFusedOpsVariantParamPack
+    cudnnSetFusedOpsVariantParamPackAttribute
+    cudnnCreateFusedOpsPlan
+    cudnnDestroyFusedOpsPlan
+    cudnnMakeFusedOpsPlan
+    cudnnFusedOpsExecute
+
+    ; cuDNN 8/9 Backend Graph API stubs
+    cudnnBackendCreateDescriptor
+    cudnnBackendDestroyDescriptor
+    cudnnBackendInitialize
+    cudnnBackendSetAttribute
+    cudnnBackendGetAttribute
+    cudnnBackendFinalize
+    cudnnBackendExecute
+
+    ; CTC Loss
+    cudnnCreateCTCLossDescriptor
+    cudnnDestroyCTCLossDescriptor
+    cudnnSetCTCLossDescriptor
+    cudnnSetCTCLossDescriptorEx
+    cudnnSetCTCLossDescriptor_v9
+    cudnnGetCTCLossWorkspaceSize
+    cudnnGetCTCLossWorkspaceSize_v8
+    cudnnCTCLoss
+    cudnnCTCLoss_v8

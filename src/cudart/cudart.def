@@ -1,0 +1,170 @@
+LIBRARY cudart64_12
+EXPORTS
+    ; Error & Version
+    cudaGetLastError
+    cudaPeekAtLastError
+    cudaGetErrorString
+    cudaGetErrorName
+    cudaDriverGetVersion
+    cudaRuntimeGetVersion
+
+    ; Device Management
+    cudaGetDeviceCount
+    cudaGetDevice
+    cudaSetDevice
+    cudaInitDevice
+    cudaSetDeviceFlags
+    cudaGetDeviceFlags
+    cudaGetDeviceProperties
+    cudaGetDeviceProperties_v2
+    cudaDeviceGetAttribute
+    cudaDeviceSynchronize
+    cudaThreadSynchronize
+    cudaDeviceReset
+    cudaThreadExit
+    cudaDeviceCanAccessPeer
+    cudaDeviceEnablePeerAccess
+    cudaDeviceDisablePeerAccess
+    cudaDeviceGetP2PAttribute
+    cudaDeviceGetPCIBusId
+    cudaDeviceGetByPCIBusId
+    cudaChooseDevice
+    cudaSetValidDevices
+    cudaDeviceGetStreamPriorityRange
+    cudaDeviceGetLimit
+    cudaDeviceSetLimit
+    cudaDeviceSetCacheConfig
+    cudaDeviceGetCacheConfig
+    cudaDeviceGetSharedMemConfig
+    cudaDeviceSetSharedMemConfig
+    cudaDeviceGetDefaultMemPool
+    cudaDeviceGetMemPool
+    cudaDeviceSetMemPool
+
+    ; Memory & Pools
+    cudaMalloc
+    cudaMallocPitch
+    cudaMalloc3D
+    cudaMallocManaged
+    cudaMallocHost
+    cudaHostAlloc
+    cudaFree
+    cudaFreeHost
+    cudaHostGetDevicePointer
+    cudaHostGetFlags
+    cudaHostRegister
+    cudaHostUnregister
+    cudaMemGetInfo
+    cudaMemPrefetchAsync
+    cudaMemAdvise
+    cudaPointerGetAttributes
+    cudaMallocAsync
+    cudaFreeAsync
+    cudaMallocFromPoolAsync
+    cudaMemPoolCreate
+    cudaMemPoolDestroy
+    cudaMemPoolTrimTo
+    cudaMemPoolSetAttribute
+    cudaMemPoolGetAttribute
+    cudaMemPoolSetAccess
+    cudaMemPoolGetAccess
+
+    ; Copy & Memset
+    cudaMemcpy
+    cudaMemcpyAsync
+    cudaMemcpyPeer
+    cudaMemcpyPeerAsync
+    cudaMemcpy2D
+    cudaMemcpy2DAsync
+    cudaMemcpy3D
+    cudaMemcpy3DAsync
+    cudaMemcpyToSymbol
+    cudaMemcpyToSymbolAsync
+    cudaMemcpyFromSymbol
+    cudaMemcpyFromSymbolAsync
+    cudaMemset
+    cudaMemsetAsync
+    cudaMemset2D
+    cudaMemset2DAsync
+    cudaMemset3D
+    cudaMemset3DAsync
+
+    ; Streams & Events
+    cudaStreamCreate
+    cudaStreamCreateWithFlags
+    cudaStreamCreateWithPriority
+    cudaStreamDestroy
+    cudaStreamSynchronize
+    cudaStreamQuery
+    cudaStreamWaitEvent
+    cudaStreamGetFlags
+    cudaStreamGetPriority
+    cudaStreamAddCallback
+    cudaLaunchHostFunc
+    cudaStreamBeginCapture
+    cudaStreamEndCapture
+    cudaStreamIsCapturing
+    cudaThreadExchangeStreamCaptureMode
+    cudaStreamGetCaptureInfo
+    cudaStreamGetCaptureInfo_v2
+    cudaEventCreate
+    cudaEventCreateWithFlags
+    cudaEventDestroy
+    cudaEventRecord
+    cudaEventRecordWithFlags
+    cudaEventQuery
+    cudaEventSynchronize
+    cudaEventElapsedTime
+
+    ; Graphs
+    cudaGraphCreate
+    cudaGraphDestroy
+    cudaGraphInstantiate
+    cudaGraphInstantiateWithFlags
+    cudaGraphInstantiateWithParams
+    cudaGraphLaunch
+    cudaGraphExecDestroy
+    cudaGraphExecUpdate
+    cudaGraphGetNodes
+    cudaGraphGetEdges
+    cudaGraphNodeGetType
+    cudaGraphKernelNodeGetAttribute
+    cudaGraphAddEmptyNode
+
+    ; Fatbin Registration & Launch
+    __cudaRegisterFatBinary
+    __cudaRegisterFatBinaryEnd
+    __cudaUnregisterFatBinary
+    __cudaRegisterFunction
+    __cudaRegisterVar
+    __cudaRegisterManagedVar
+    __cudaRegisterTexture
+    __cudaRegisterSurface
+    __cudaPushCallConfiguration
+    __cudaPopCallConfiguration
+    cudaLaunchKernel
+    cudaLaunchKernelExC
+    cudaLaunchCooperativeKernel
+    cudaFuncGetAttributes
+    cudaFuncSetAttribute
+    cudaFuncSetCacheConfig
+    cudaFuncSetSharedMemConfig
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor
+    cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+    cudaOccupancyMaxPotentialBlockSize
+    cudaOccupancyMaxPotentialBlockSizeWithFlags
+    cudaGetSymbolAddress
+    cudaGetSymbolSize
+    cudaGetFuncBySymbol
+
+    ; Misc, Profiler, Driver Entry Points & IPC
+    cudaProfilerStart
+    cudaProfilerStop
+    cudaGetDriverEntryPoint
+    cudaGetDriverEntryPointByVersion
+    cudaIpcGetMemHandle
+    cudaIpcOpenMemHandle
+    cudaIpcCloseMemHandle
+    cudaIpcGetEventHandle
+    cudaIpcOpenEventHandle
+    cudaCreateChannelDesc
