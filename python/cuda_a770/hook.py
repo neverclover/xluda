@@ -4,11 +4,15 @@ Call ``cuda_a770.enable()`` before or after ``import torch`` to transparently
 redirect ``torch.cuda`` calls, CUDA device specs, AMP autocast/GradScaler,
 ``safetensors``, ``flash_attn``, ``xformers``, ``bitsandbytes``, ``pynvml``,
 and ``triton`` onto native Intel Arc A770 PyTorch XPU with near-zero overhead.
+
+Set ``CUDA_A770_FUSE_MATMUL_FLOAT=0`` before enabling the hook to require
+intermediate FP16 rounding even for ``torch.matmul(a, b).float()``.
 """
 
 from __future__ import annotations
 
 import contextlib
+import dis
 import functools
 import importlib.abc
 import importlib.machinery
@@ -323,6 +327,161 @@ def _make_stream_wrapper(xpu: Any, norm_dev: Callable[[Any], Any]):
 # ---------------------------------------------------------------------------
 # Patching torch
 # ---------------------------------------------------------------------------
+@functools.lru_cache(maxsize=256)
+def _matmul_float_callee_tag(code: types.CodeType, offset: int) -> Optional[Tuple]:
+    """Resolve callee provenance of a temporary immediately consumed by ``.float()``.
+
+    Returns a hashable tag describing how to find the callable that ``f_lasti``
+    belongs to, or ``None`` when the bytecode shape is not a bare ``mm(...).float()``.
+    Any unfamiliar opcode fails closed (no fusion).
+    """
+    # f_lasti can point inside CALL's inline cache. Use logical instructions
+    # instead of assuming particular opcode numbers or cache sizes.
+    instructions = [inst for inst in dis.get_instructions(code) if inst.opname != "CACHE"]
+    prev_idx = None
+    for idx, inst in enumerate(instructions):
+        if inst.offset > offset:
+            break
+        prev_idx = idx
+    if prev_idx is None or prev_idx + 2 >= len(instructions):
+        return None
+    previous = instructions[prev_idx]
+    if previous.opname not in ("CALL", "CALL_METHOD", "CALL_FUNCTION"):
+        return None
+    inst = instructions[prev_idx + 1]
+    if inst.opname not in ("LOAD_METHOD", "LOAD_ATTR") or inst.argval != "float":
+        return None
+    call_idx = prev_idx + 2
+    if instructions[call_idx].opname == "PRECALL":  # CPython 3.11
+        call_idx += 1
+    if call_idx >= len(instructions):
+        return None
+    call = instructions[call_idx]
+    if call.opname not in ("CALL", "CALL_METHOD") or call.arg != 0:
+        return None
+
+    # Find stack-balanced straight-line suffixes ending at the matmul CALL that
+    # never touch stack slots below their own base. All such suffixes must agree
+    # on the callee tag, which proves it is the callable executed at prev_idx.
+    jump_targets = {
+        inst.argval for inst in instructions if inst.opcode in dis.hasjrel or inst.opcode in dis.hasjabs
+    }
+
+    def simulate_suffix(start: int) -> Optional[Tuple]:
+        stack: List[Any] = []
+        for cur in instructions[start : prev_idx + 1]:
+            before = len(stack)
+            try:
+                se = (
+                    dis.stack_effect(cur.opcode, cur.arg, jump=False)
+                    if cur.opcode in dis.hasarg
+                    else dis.stack_effect(cur.opcode)
+                )
+            except ValueError:
+                return None
+            name = cur.opname
+            if name in ("RESUME", "NOP", "PRECALL", "KW_NAMES"):
+                pass
+            elif name == "LOAD_GLOBAL":
+                if se not in (1, 2):
+                    return None
+                if se == 2:
+                    stack.append(("null",))
+                stack.append(("global", cur.argval))
+            elif name in ("LOAD_NAME", "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_DEREF", "LOAD_CLASSDEREF"):
+                stack.append(("local", cur.argval))
+            elif name == "LOAD_CONST":
+                stack.append(None)
+            elif name == "PUSH_NULL":
+                stack.append(("null",))
+            elif name in ("LOAD_ATTR", "LOAD_METHOD"):
+                if not stack or se < 0:
+                    return None
+                base = stack.pop()
+                for _ in range(se):
+                    stack.append(None)
+                stack.append(("attr", base, cur.argval))
+            elif name in ("CALL", "CALL_FUNCTION"):
+                if not isinstance(cur.arg, int):
+                    return None
+                pops = 1 - se
+                if len(stack) < pops or pops < cur.arg + 2:
+                    return None
+                popped = stack[-pops:]
+                del stack[-pops:]
+                stack.append(("call", popped[-(cur.arg + 1)]))
+            elif name in ("STORE_FAST", "STORE_NAME", "STORE_DEREF", "POP_TOP"):
+                if not stack:
+                    return None
+                stack.pop()
+            elif name in ("BINARY_OP", "BINARY_SUBSCR"):
+                if len(stack) < 2:
+                    return None
+                stack.pop()
+            elif name in ("UNARY_POSITIVE", "UNARY_NEGATIVE", "UNARY_NOT"):
+                if not stack:
+                    return None
+            elif name in ("BUILD_TUPLE", "BUILD_LIST"):
+                if not isinstance(cur.arg, int) or len(stack) < cur.arg:
+                    return None
+                if cur.arg:
+                    del stack[-cur.arg:]
+                stack.append(None)
+            else:
+                return None
+            if len(stack) - before != se:
+                return None
+        if len(stack) != 1 or not isinstance(stack[0], tuple) or len(stack[0]) != 2 or stack[0][0] != "call":
+            return None
+        return stack[0][1]
+
+    found: Optional[Tuple] = None
+    window_start = max(0, prev_idx - 160)
+    for start in range(prev_idx - 1, window_start - 1, -1):
+        seg = instructions[start:prev_idx]
+        if any(
+            cur.opcode in dis.hasjrel
+            or cur.opcode in dis.hasjabs
+            or cur.opname in ("RETURN_VALUE", "RAISE_VARARGS")
+            or (cur.offset in jump_targets and cur.offset != instructions[start].offset)
+            for cur in seg
+        ):
+            break
+        tag = simulate_suffix(start)
+        if tag is None:
+            continue
+        if found is None:
+            found = tag
+        elif tag != found:
+            return None
+    return found
+
+
+def _is_matmul_wrapper_callee(caller: types.FrameType, callee_tag: Optional[Tuple], wrapper_fn: Any) -> bool:
+    """Confirm the CALL's callee resolves to our wrapper without invoking descriptors."""
+    if not isinstance(callee_tag, tuple) or len(callee_tag) < 2:
+        return False
+    kind = callee_tag[0]
+    if kind == "global":
+        return caller.f_globals.get(callee_tag[1]) is wrapper_fn
+    if kind == "local":
+        return caller.f_locals.get(callee_tag[1]) is wrapper_fn
+    if kind == "attr" and len(callee_tag) == 3:
+        base_tag, attr_name = callee_tag[1], callee_tag[2]
+        if not isinstance(base_tag, tuple) or len(base_tag) != 2:
+            return False
+        if base_tag[0] == "global":
+            base_obj = caller.f_globals.get(base_tag[1])
+        elif base_tag[0] == "local":
+            base_obj = caller.f_locals.get(base_tag[1])
+        else:
+            return False
+        if not isinstance(base_obj, types.ModuleType):
+            return False
+        return base_obj.__dict__.get(attr_name) is wrapper_fn
+    return False
+
+
 def _patch_torch(torch_mod: types.ModuleType) -> None:
     if _STATE.torch_patched:
         return
@@ -1422,6 +1581,47 @@ def _patch_torch(torch_mod: types.ModuleType) -> None:
         return orig_load(*args, **kwargs)
 
     _save_and_set(torch_mod, "load", _wrapped_load)
+
+    # Fuse a transient half matmul followed immediately by widening. A stored
+    # half result, out= tensor or gradient must retain native rounding semantics.
+    if sys.implementation.name == "cpython" and os.environ.get("CUDA_A770_FUSE_MATMUL_FLOAT", "1") == "1":
+        orig_matmul = torch_mod.matmul
+
+        @functools.wraps(orig_matmul)
+        def _matmul(input: Any, other: Any, *, out: Any = None) -> Any:
+            if out is not None:
+                return orig_matmul(input, other, out=out)
+            if (
+                type(input) is Tensor and type(other) is Tensor
+                and input.ndim == other.ndim == 2
+                and input.dtype == other.dtype == torch_mod.float16
+                and not input.is_nested and not other.is_nested
+                # Only spend two FP32 input buffers if they fit in the
+                # eliminated FP16 temporary. Keep GEMV-like calls native.
+                and 2 * (input.numel() + other.numel()) <= input.size(0) * other.size(1)
+                and input.device.type == "xpu" and input.device == other.device
+                and input.layout == other.layout == torch_mod.strided
+                and not (input.requires_grad or other.requires_grad)
+                and not torch_mod.is_autocast_enabled("xpu")
+                and not torch_mod.compiler.is_compiling()
+                and not torch_mod.jit.is_tracing()
+            ):
+                try:
+                    caller = sys._getframe(1)
+                    callee_tag = _matmul_float_callee_tag(caller.f_code, caller.f_lasti)
+                    fuse = _is_matmul_wrapper_callee(caller, callee_tag, _matmul)
+                except (AttributeError, RuntimeError, ValueError, KeyError, TypeError):
+                    # A non-Python caller or a restricted interpreter.
+                    fuse = False
+                if fuse:
+                    # XPU torch 2.8 has no mm(out_dtype=float32). Widen the
+                    # already quantized operands exactly and keep the dot in
+                    # FP32 on device through the following (now no-op) cast.
+                    return orig_matmul(input.float(), other.float())
+            return orig_matmul(input, other)
+
+        _register_jit_wrapper(orig_matmul, _matmul)
+        _save_and_set(torch_mod, "matmul", _matmul)
 
     # GPU-resident XPU FP8 torch._scaled_mm (eliminates 35x-slower silent CPU fallback)
     if hasattr(torch_mod, "_scaled_mm"):
