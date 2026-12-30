@@ -248,6 +248,24 @@ class PtxE2EOclocTests(unittest.TestCase):
             self.assertFalse(r2[3])
             self.assertEqual(len(list(dir_b.glob("*.a770bin"))), 1)
 
+    def test_cache_salt_isolates_single_entry_cache(self):
+        src = make_kernel("salt_k", "st.global.u32 [%rd1], %r1;")
+        ptx = Ptx()
+        with isolated_cache_dir("salt") as cdir:
+            os.environ["CUDA_A770_CACHE_SALT"] = "salt-alpha"
+            r1 = ocloc_or_skip(self, ptx.compile(src, b"salt_k"))
+            self.assertEqual(r1[0], 0, r1[4])
+            self.assertFalse(r1[3])
+            os.environ["CUDA_A770_CACHE_SALT"] = "salt-beta"
+            r2 = ocloc_or_skip(self, ptx.compile(src, b"salt_k"))
+            self.assertEqual(r2[0], 0, r2[4])
+            self.assertFalse(r2[3])
+            self.assertEqual(len(list(cdir.glob("*.a770bin"))), 2)
+            os.environ["CUDA_A770_CACHE_SALT"] = "salt-alpha"
+            r3 = ocloc_or_skip(self, ptx.compile(src, b"salt_k"))
+            self.assertEqual(r3[0], 0, r3[4])
+            self.assertTrue(r3[3])
+
     def test_unsupported_ptx_rejected_pre_ocloc(self):
         # Unsupported PTX never reaches ocloc and must return -4 with translation-failed message.
         src = make_kernel("bad_before_ocloc", "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes"
