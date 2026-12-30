@@ -939,6 +939,14 @@ def rmsnorm(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Drop-in ``flashinfer.norm.rmsnorm`` computed with FP32 accumulation."""
+    if input.dtype in (torch.float16, torch.bfloat16):
+        try:
+            from . import esimd_l0 as _esimd_l0
+            res = _esimd_l0.try_rmsnorm(input, weight, eps, out=out)
+            if res is not None:
+                return res
+        except Exception:
+            pass
     x = input.float()
     rstd = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
     res = (x * rstd * weight.float()).to(input.dtype)
@@ -958,6 +966,13 @@ def fused_add_rmsnorm(
 
     Updates ``residual = input + residual`` and ``input = rmsnorm(residual, weight, eps)``.
     """
+    if input.dtype in (torch.float16, torch.bfloat16):
+        try:
+            from . import esimd_l0 as _esimd_l0
+            if _esimd_l0.try_fused_add_rmsnorm(input, residual, weight, eps):
+                return
+        except Exception:
+            pass
     r = residual.float() + input.float()
     residual.copy_(r.to(residual.dtype))
     rstd = torch.rsqrt(r.pow(2).mean(dim=-1, keepdim=True) + eps)
