@@ -12,33 +12,43 @@
 
 | Layer | Purpose | Implementation |
 | :--- | :--- | :--- |
-| **Layer A (Native C++ DLLs)** | Drop-in Windows CUDA 11/12/13 runtime & math DLLs (`14` core DLLs + version aliases) | Level Zero (8-slot in-order ring-batch stream engine, 512 KB pinned staging) + Intel oneAPI SYCL (`oneMKL`, `oneDNN`) + PTX→OpenCL→`ocloc64.dll` JIT with SHA-256 `.a770bin` disk caching + live Intel IGCL (`ControlLib.dll`) `nvml.dll`/`nvidia-smi.exe` telemetry |
-| **Layer B (Python Hook & Shims)** | Transparent `torch.cuda` → `torch.xpu` redirection + drop-in shims for CUDA-only AI libraries (`45` modules, clean `disable()` rollback) | `cuda_a770.hook` + GPU-resident XPU / Triton-XPU shims (`sageattention`, `spas_sage_attn`, `flash_attn` 2/3, `flashinfer`, `xformers`, `torch._scaled_mm` FP8, `transformer_engine`, `bitsandbytes`, `awq_ext`, `gptq_marlin`, `nunchaku`, `causal_conv1d`, `mamba_ssm`, `fla`, `liger_kernel`, `apex`, `nvdiffrast`, `gsplat`, `MultiScaleDeformableAttention`, `torch_scatter`, `triton`, `pynvml`) |
+| **Layer A (Native C++ DLLs)** | Drop-in Windows CUDA 11/12/13 runtime & math DLLs (`13` public CUDA/NVML DLLs + `2` internal core DLLs = `15` distinct DLL images, plus `15` version aliases = `30` DLLs and `2` EXEs deployed) | Level Zero (8-slot in-order ring-batch stream engine, 512 KB pinned staging, pre-recorded command-list replay for pure GPU CUDA Graphs with module/kernel lifetime retention) + Intel oneAPI SYCL (`oneMKL`, `oneDNN`) + PTX→OpenCL→`ocloc64.dll` JIT with SHA-256 `.a770bin` disk caching + live Intel IGCL (`ControlLib.dll`) `nvml.dll`/`nvidia-smi.exe` telemetry |
+| **Layer B (Python Hook & Shims)** | Transparent `torch.cuda` → `torch.xpu` redirection + API-subset shims for CUDA-only AI libraries (`22` top-level package roots / `74` intercepted dotted module paths in `_INTERCEPT_MAP`, plus `triton` wrapping and `pynvml`; clean `disable()` rollback) | `cuda_a770.hook` + GPU-resident XPU / Triton-XPU shims (`sageattention`, `spas_sage_attn`, `flash_attn` 2/3, `flashinfer`, `xformers`, `torch._scaled_mm` FP8, `transformer_engine`, `bitsandbytes`, `awq_ext`, `gptq_marlin`, `nunchaku`, `causal_conv1d`, `mamba_ssm`, `fla`, `liger_kernel`, `apex`, `nvdiffrast`, `gsplat`, `MultiScaleDeformableAttention`, `torch_scatter`, `triton`, `pynvml`) |
 
 ---
 
 ## Verified Hardware Scorecard (Intel Arc A770, 16 GB, Windows)
 
-| Suite Command | Score (Honest Rubric) | Key Highlights |
+Scores below reflect live runs on Intel Arc A770 (`branch dev/arch-opt` work; note `main` at `007db1e` had two packaging regressions in `run_production_suite.py` (`REPO_ROOT` `NameError`) and `checks_usability.py` (`os` `NameError`) that are fixed on this branch).
+
+| Suite Command | Score (Honest Rubric) | Status & Key Highlights |
 | :--- | ---: | :--- |
-| `cuda-a770-test --full` | **`200.00 / 200.00`** | Compat `100/100` + Usability `100/100` across 12 categories (`llama.cpp`, Blender 5.1 Cycles, PyTorch ecosystem, terminal UX, isolation & rollback) |
-| `cuda-a770-test --production` | **`100.00 / 100.00`** | 7/7 production scenarios: zero-config `llama-server.exe` (`26–29 tok/s`, `PPL=7.94`), Blender 5.1 Cycles textured studio (`8.6s` warm, `71.61 dB`), ComfyUI AIGC + 512px VAE (`52.12 dB`), 4-bit NF4 QLoRA (`acc=97.5%`), FasterRCNN/Kornia/Whisper (`83 tok/s`), 5 native C++ CUDA apps, 3-process concurrency + 500-cycle zero-leak soak |
-| `cuda-a770-test --frontier` | **`93.00 / 100.00`** | `cusparse` 17/17, `cusolver` 15/15, `cufftw`/`nvJitLink` 13/13; unmodified PyPI **`onnxruntime-gpu==1.26.0`** (`174/174` imports, `47/47` CUDA nodes, `0` CPU fallback); **Numba `@cuda.jit`** 3/3 (`1,330.6 GFLOPS`); **`cupy.RawKernel`** (`297–334 GB/s`); Native 3DGS (`756 FPS` E2E / `2,271 FPS` rasterizer) + Diff 3DGS (`35.46 dB`) + Instant-NGP (`48.52 dB`); FAISS 500K (`10,447 QPS`, `100%` Recall@10) + COLMAP 16K (`5.79 Gpairs/s`); official unmodified NVIDIA **`torch 2.5.1+cu124`** `3/5` PASS |
-| `cuda-a770-test --ai-ops` | **`100.00 / 100.00`** | `61/61` checks across 10 high-frequency AI scenarios: `torch._scaled_mm` FP8 (**`50.9×–75.1×`** vs stock CPU fallback, `0` warnings), `LigerFusedLinearCrossEntropyLoss` (**`-63.5%` peak VRAM**, `dx_err=2.33e-10`), `LigerRMSNorm` (`triton_xpu`), `SageAttention` (opt-in Triton-XPU INT8 XMX `dpas` `cos=0.99993`, default fast XPU SDPA `1.21 ms` @ `S=2048` / `3.72 ms` @ `S=4096`), `SpargeAttn`, `FlashAttn-2/3` KV-cache/Paged, `FlashInfer`, `AWQ`/`GPTQ`/`Nunchaku SVDQuant`, `causal_conv1d`, `Mamba-1/2 SSD`, `FLA` (WY parallel **`5.99×`** vs recurrent), `nvdiffrast`, `gsplat`, `MSDeformAttn`, `torch_scatter` |
+| `cuda-a770-test --quick` | **`140.00 / 140.00`** | **Re-verified `PASS` (exit 0)** in a fresh terminal with zero preset `CUDA_A770_*` env vars (self-contained installed test bundle): 7/7 non-skipped categories full marks, including real `isolation_reversibility` (System32 absence, User PATH clean, ASCII DLL-free CLI, real Layer B `enable()`/`disable()` rollback probe, matching uninstall/profile AST) |
+| `cuda-a770-test --ai-ops` | **`100.00 / 100.00`** | **Re-verified `PASS` (exit 0, `61/61` checks across 6 tracks, ~120 s)**: FP8 `_scaled_mm` BF16 XMX emulation, Liger FLCE `-63.5%` peak VRAM, SageAttention (`auto` XPU SDPA default, opt-in `triton_int8` kernel passes accuracy), FlashAttn/FlashInfer/xformers, AWQ/GPTQ/Nunchaku, Mamba/FLA, 3D/scatter ops |
+| `cuda-a770-test --frontier` | **`85.00 / 100.00` measured** (historical `93.00` when FAISS FP16 recall passes) | **`gate_status: FAIL` (exit 1) under current FAISS threshold**, with **zero track-score regression vs pre-change baseline**: `new_math_dlls` `20/20`, `onnxruntime_cuda` `20/20` (unmodified ORT `1.26.0`, `174/174` PE imports, `47/47` CUDA nodes), `3dgs_hashgrid` `20/20`, Numba `@cuda.jit` `3/3` + `cupy.RawKernel` pass (`cupy_numba` `12/15`, `0/8` other CuPy subtests), `torch_cu124_native` `6/10` (`stage1/3/4` pass, `stage2/5` fail on SASS-only ATen kernels), COLMAP `7/7` (`6.3 Gpairs/s`, `100%` overlap). `faiss_colmap` scores `7/15` because FP32 Recall@10 is `100%` (`~10.4k QPS`) but FP16 GEMM Recall@10 measured `99.375%` against a hardcoded `>= 99.5%` gate (`scen_faiss_vector_search.py`), and `faiss_colmap` gate requires full points |
+| `cuda-a770-test --production` | Subsets verified (full `100/100` **not** re-run end-to-end on this branch) | Entry fixed and verified. `--only native_cuda_apps` **re-verified `15/15 PASS` (exit 0)** (`5/5` MSVC-compiled CUDA apps incl. host-callback MHA graph). `--only blender_studio` scene checks **verified `9/9 PASS`** (`MAE=0.001/255`, `PSNR=71.60 dB`, `8.7` zero-config CC, `8.7s` render wall) **when warm `.a770bin` PTX cache is available**: full cold `ocloc` compilation of Cycles' largest kernels (e.g. `kernel_gpu_integrator_shade_surface`, 10.4 MB expanded OpenCL) exceeds the default `420s` scenario timeout on a 1.8 GHz CPU. Remaining scenarios require model/env inputs (`--model` / `CUDA_A770_GGUF_MODEL`, `CUDA_A770_COMFY_MODELS_DIR`) |
+| `cuda-a770-test --full` | Not re-run on this branch | Historical pre-packaging record was `200.00/200.00`; includes all heavy llama/Blender/HF/benchmark categories and requires `--model` (`CUDA_A770_GGUF_MODEL`), Blender, and populated probe venvs. `--quick` is the verified fast regression gate |
+
+### CUDA Graph Pre-recorded Replay Benchmark (`test_graph_replay.exe`)
+- Built by `scripts\build_tests.bat` into `build/bin/Release/test_graph_replay.exe` (standalone, does not alter compat rubric weights).
+- **Pure GPU graph (64 kernel nodes, pre-recorded L0 command list replay vs eager ring launches)**: outputs exact (`10240/10240` checks pass over 10 rounds of fresh device inputs; capture phase verified side-effect-free); **per-round launch + stream sync `357.4 µs → 206.6 µs` (`1.73×` lower wall time)** on 256-float micro-kernels; pipelined submit throughput ~`123 µs/graph` (CPU submit bound below GPU execution once 8 rotating slots fill). When batch ring is disabled, graph launch safely falls back to sequential per-node execution (`graph ≈ eager` confirmed by A/B).
+- Graphs containing host callbacks (e.g. library GEMM callbacks in `app_mha_graph_pipeline`), pageable host transfers, event waits, or non-batch-ring streams fall back to ordered per-node execution with error propagation (MHA native app `15/15` verified).
+- Module/kernel reference counting added in `cuda_a770_core.dll` so `cuModuleUnload` releases creator references only: child kernels and modules stay alive until all Graph Exec / kernel references are released (L0 child-before-parent destruction order respected).
 
 ### Selected Layer A Benchmarks
 - **8-slot Level Zero Ring-Batch launch latency**: `43.52 µs` → **`2.67 µs`** (`16.3×` speedup)
-- **PE static import parity**: `torch_cuda.dll` **`404/404`** (math/FFT/linker), `cusolverMg64_11.dll` **`6/6`**, `onnxruntime_providers_cuda.dll` (`1.26.0`) **`174/174`**
-- **Layer A 14 core DLLs**: `nvcuda`, `cudart64_12` (+`110`/`120`/`13`), `cublas64_12` (+`11`/`13`), `cublasLt64_12` (+`11`/`13`), `cudnn64_9` (+`8`, full Backend Graph API for `CONV_FPROP`/`BWD_DATA`/`BWD_FILTER`), `cufft64_11` (+`10`/`12`), `cufftw64_11` (`70/70`), `curand64_10`, `cusparse64_12` (+`11`, `120` exports), `cusolver64_11` (+`10`, `164` exports), `nvrtc64_120_0` (+`112_0`/`120`), `nvJitLink_120_0` (`80/80`), `nvml`, plus `cuda_a770_core` / `cuda_a770_ptx`.
+- **PE static export parity (verified by frontier suite)**: `onnxruntime_providers_cuda.dll` (`1.26.0`) **`174/174`** static imports resolved; C-suite symbol subsets check 114 cuSOLVER and 98 cuSPARSE imports used by `torch_cuda.dll` (`cusolverMg64_11.dll` is **not** shipped).
+- **Layer A 15 distinct DLL images (`30` DLLs with version aliases) + `2` EXEs**: `nvcuda`, `cudart64_12` (+`110`/`120`/`13`), `cublas64_12` (+`11`/`13`), `cublasLt64_12` (+`11`/`13`), `cudnn64_9` (+`8`, cuDNN Backend Graph API supports conv `FPROP`/`BWD_DATA`/`BWD_FILTER` descriptor nodes translated to legacy conv calls; pointwise/matmul/reduction graph fusion is not implemented), `cufft64_11` (+`10`/`12`), `cufftw64_11` (`70` exports), `curand64_10`, `cusparse64_12` (+`11`, `120` exports), `cusolver64_11` (+`10`, `164` dense-only exports; no `cusolverSp*`/`cusolverRf*`), `nvrtc64_120_0` (+`112_0`/`120`, token/regex CUDA→OpenCL rewriter), `nvJitLink_120_0` (`80` `.def` entries; concatenates PTX text rather than producing a binary cubin), `nvml`, plus internal `cuda_a770_core` / `cuda_a770_ptx`.
 
 ---
 
 ## Honest Architectural Boundaries
 
-1. **SASS-only Windows binaries (no PTX)**: XLUDA translates PTX (not proprietary NVIDIA SASS). For example, the official Windows `torch 2.5.1+cu124` wheel ships `0/411` PTX fatbins (`3,041` SASS-only CUBINs): device discovery, raw H2D/D2H (`0.0` error), `cuBLAS`, and `cuDNN` work natively (`3/5` stages), while ATen CUDA elementwise/fill kernels require Layer B (`torch.xpu`). By contrast, `onnxruntime-gpu==1.26.0` ships `230/230` fatbins with `sm_90` PTX and runs `47/47` nodes on `CUDAExecutionProvider`.
-2. **CuPy `13.4.1`**: `cupy.RawKernel` passes (`297–334 GB/s`), while `ElementwiseKernel`/`fft2` (`cupy/complex.cuh` CCCL C++ headers), `ReductionKernel`, legacy Cython `cublas`/`cusolver`/`cusparse` symbol sets, and signed `ssize_t` handling of Intel L0 canonical high GPU VAs (`0xffff...`) in `curand.pyx`/`cuda.core` remain open.
-3. **DG2 hardware differences**: Intel Arc A770 lacks native hardware FP8 Tensor Cores (FP8 `_scaled_mm` runs overflow-safe BF16 XMX with FP32 epilogue). Generic Triton-XPU `32×32` INT8 SageAttention loops spill registers on DG2 and are slower than native oneDNN/Xe XMX SDPA, so `CUDA_A770_SAGE_BACKEND=auto` defaults to fast XPU SDPA while keeping `triton_int8` opt-in.
-4. **Uncovered NVIDIA subsystems**: NVENC/NVDEC (use Intel QSV), OptiX ray tracing, NCCL multi-GPU comms, and CUDA–OpenGL/DirectX/Vulkan interop.
+1. **SASS-only Windows binaries (no PTX)**: XLUDA translates PTX (not proprietary NVIDIA SASS). For example, the official Windows `torch 2.5.1+cu124` wheel ships `0/411` PTX fatbins (`3,041` SASS-only CUBINs): device discovery (`stage1`), `cuBLAS` (`stage3`), and `cuDNN` (`stage4`) pass (`3/5` stages); raw H2D→D2H copy inside `stage2` is exact (`0.0` diff) but `stage2` then fails on `torch.zeros` and `stage5` fails on `relu`/`add`/`softmax` because those ATen fill/elementwise kernels are SASS-only. By contrast, `onnxruntime-gpu==1.26.0` fatbins with `sm_90` PTX run `47/47` nodes on `CUDAExecutionProvider`. Also note unknown PTX opcodes in `ptx_to_ocl.cpp` are currently emitted as comments rather than failing compilation, and `mma.sync` is software-emulated in OpenCL loops rather than mapped to hardware XMX `dpas`.
+2. **Compute capability & SLM target (`sm_86`)**: Default reported compute capability is `8.6` and `get_arch_list()` returns only `['sm_86']` (no `sm_89`/`sm_90` advertised). By default `CUDA_A770_CC_PROFILE=auto` keeps two per-process compatibility profiles because they avoid specific PTX paths that do not yet translate cleanly on DG2: `llama-*`/`ggml-*` → `6.1` (scalar PTX; avoids `flash_attn_ext` PTX compilation stalls) and `blender*` → `8.7` (Cycles `sm_87` PTX selection). Set `CUDA_A770_CC_PROFILE=unified` (or `CUDA_A770_DISABLE_PROCESS_CC_PROFILE=1`) to force a single uniform CC (`CUDA_A770_COMPUTE_CAP` or `8.6`) and matching PTX target across all processes. Note A770's max shared local memory per workgroup is **64 KiB**, whereas RTX 3090 (`sm_86`) allows opt-in up to ~99 KiB: some `sm_86` `mmq` kernels request e.g. `68 KiB` dynamic SLM and cannot execute on DG2 even under unified CC. CUDA Graphs composed purely of kernels, D2D copies, and device memsets replay via pre-recorded L0 command lists; graphs containing host callbacks (such as library-internal callbacks) or host transfers fall back to ordered per-node execution.
+3. **CuPy `13.4.1`**: `cupy.RawKernel` passes (`297–334 GB/s`), while `ElementwiseKernel`/`fft2` (`cupy/complex.cuh` CCCL C++ headers), `ReductionKernel`, legacy Cython `cublas`/`cusolver`/`cusparse` symbol sets, and signed `ssize_t` handling of Intel L0 canonical high GPU VAs (`0xffff...`) in `curand.pyx`/`cuda.core` remain open.
+4. **DG2 hardware differences**: Intel Arc A770 lacks native hardware FP8 Tensor Cores (FP8 `_scaled_mm` runs overflow-safe BF16 XMX with FP32 epilogue). Generic Triton-XPU `32×32` INT8 SageAttention loops spill registers on DG2 and are slower than native oneDNN/Xe XMX SDPA, so `CUDA_A770_SAGE_BACKEND=auto` defaults to fast XPU SDPA while keeping `triton_int8` opt-in.
+5. **Uncovered NVIDIA subsystems**: NVENC/NVDEC (use Intel QSV), OptiX ray tracing, NCCL multi-GPU comms, and CUDA–OpenGL/DirectX/Vulkan interop.
 
 ---
 
@@ -58,7 +68,7 @@
 # Optional: override build output directory (defaults to .\build)
 $env:CUDA_A770_BUILD_ROOT = "C:\path\to\cuda-a770-build"
 
-# Build Layer A DLLs & launchers (14 core DLLs + aliases)
+# Build Layer A DLLs & launchers (15 distinct DLL images + version aliases + 2 EXEs)
 .\scripts\build_all.bat
 
 # Build native C/C++ verification suites
@@ -69,7 +79,7 @@ $env:CUDA_A770_PYTHON = "C:\path\to\xpu-venv\Scripts\python.exe"
 .\scripts\deploy-terminal.ps1
 ```
 
-`deploy-terminal.ps1` adds **only** `%LOCALAPPDATA%\cuda-a770\cli` (pure-ASCII `.cmd` wrappers, zero DLLs) to User `PATH`, and can be completely removed with `cuda-a770-uninstall`.
+`deploy-terminal.ps1` adds **only** `%LOCALAPPDATA%\cuda-a770\cli` (pure-ASCII `.cmd` wrappers, zero DLLs) to User `PATH`, and can be completely removed with `cuda-a770-uninstall`. It also mirrors the `tests/`, `python/`, `include/`, and deployment PowerShell scripts into the install root, records `-TestbedRoot` (auto-derived from `-SourceBinDir` / `CUDA_A770_TESTBED`), and points `cuda-a770-test.cmd` at that installed bundle so the test CLI keeps working even if the source checkout is moved.
 
 ### Environment Variables
 
@@ -79,7 +89,10 @@ $env:CUDA_A770_PYTHON = "C:\path\to\xpu-venv\Scripts\python.exe"
 | `CUDA_A770_BUILD_ROOT` | Override build directory for `build_all.bat` / `build_tests.bat` / `deploy-terminal.ps1` |
 | `CUDA_A770_CACHE_DIR` | PTX / `.a770bin` disk cache directory (default: `%LOCALAPPDATA%\cuda-a770\cache\ptx`) |
 | `CUDA_A770_TRACE=1` | Print Driver / PTX API traces to stderr |
-| `CUDA_A770_COMPUTE_CAP` | Override auto-detected compute capability (`blender*` → `8.7`, `llama-*` → `6.1`, default `8.6`) |
+| `CUDA_A770_COMPUTE_CAP` | Explicit compute capability override for both Layer A and Layer B (`8.6`, `86`, `sm_86`, etc.); also drives default PTX `target_sm` when `CUDA_A770_PTX_TARGET_SM` is unset |
+| `CUDA_A770_CC_PROFILE` | `auto` (default: `blender*` → `8.7`, `llama-*`/`ggml-*` → `6.1`, others `8.6`) \| `unified` (force single CC for every process) |
+| `CUDA_A770_DISABLE_PROCESS_CC_PROFILE` | Set to `1` for the same effect as `CUDA_A770_CC_PROFILE=unified` |
+| `CUDA_A770_PTX_TARGET_SM` | Optional explicit PTX `target_sm` override for fatbin entry selection/cache key (defaults to effective CC) |
 | `CUDA_A770_SAGE_BACKEND` | `auto` (default, fast XPU SDPA) \| `triton_int8` (opt-in Triton-XPU INT8 XMX) \| `sdpa` |
 | `CUDA_A770_GGUF_MODEL` | Path to a local `.gguf` model for `llama.cpp` benchmarks/tests |
 | `CUDA_A770_COMFY_MODELS_DIR` | Read-only ComfyUI `models/` directory for AIGC/QLoRA tests |
@@ -91,11 +104,14 @@ $env:CUDA_A770_PYTHON = "C:\path\to\xpu-venv\Scripts\python.exe"
 
 ```powershell
 nvidia-smi                                  # Live Intel IGCL telemetry
-cuda-a770-test --quick                      # Fast regression & isolation audit (140/140)
-cuda-a770-test --ai-ops                     # High-frequency AI ops suite (100/100)
-cuda-a770-test --frontier                   # Frontier CUDA ecosystem suite (93/100)
-cuda-a770-test --production                 # 7 real-world production scenarios (100/100)
-cuda-a770-test --full --timeout-scale 2.5   # Full 12-category compat + usability (200/200)
+cuda-a770-test --quick                      # Verified 140/140 (exit 0), self-contained install works in new terminals
+cuda-a770-test --ai-ops                     # Verified 100/100 (exit 0, 61/61 checks)
+cuda-a770-test --frontier                   # Measured 85/100 on this host (FAISS FP16 Recall threshold-sensitive; historical 93/100)
+cuda-a770-test --production --only native_cuda_apps          # Verified 15/15 native C++ apps
+# Pass --model <file.gguf> for llama scenarios, or set CUDA_A770_COMFY_MODELS_DIR for AIGC/QLoRA scenarios
+
+# Standalone CUDA Graph pre-recorded replay correctness & timing probe (built by build_tests.bat)
+& ".\build\bin\Release\test_graph_replay.exe" --bin-dir ".\build\bin\Release"
 ```
 
 ---

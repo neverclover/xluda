@@ -1375,30 +1375,11 @@ bool slice_ptx_single_entry(
 
 static std::string compute_build_translator_fingerprint() {
     Sha256 h;
-    const char* build_stamp = "ocloc_build:" __DATE__ " " __TIME__;
+    /* Hash a schema tag plus translator probe output rather than __DATE__/__TIME__/PE
+     * timestamps: relinking cuda_a770_ptx.dll without changing translation output must
+     * not invalidate warm .a770bin caches on disk. Bump schema tag when prelude rules change. */
+    const char* build_stamp = "ocloc_translator_schema:v4";
     h.update(build_stamp, std::strlen(build_stamp));
-
-    /* Mix in loaded cuda_a770_ptx.dll PE link timestamp & code size from memory
-     * so incremental relinks of ptx_to_ocl.obj also rotate the cache key cleanly. */
-    HMODULE self_mod = nullptr;
-    if (GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(&compute_build_translator_fingerprint),
-            &self_mod) && self_mod) {
-        const auto* base = reinterpret_cast<const uint8_t*>(self_mod);
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 4096) {
-            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                uint32_t pe_meta[3] = {
-                    static_cast<uint32_t>(nt->FileHeader.TimeDateStamp),
-                    static_cast<uint32_t>(nt->OptionalHeader.SizeOfCode),
-                    static_cast<uint32_t>(nt->OptionalHeader.SizeOfInitializedData)
-                };
-                h.update(pe_meta, sizeof(pe_meta));
-            }
-        }
-    }
 
     /* Translate a canonical 3-line mini-PTX snippet once via ptx_translate_internal
      * to fingerprint the live ptx_to_ocl prelude, helpers, and instruction emitter. */

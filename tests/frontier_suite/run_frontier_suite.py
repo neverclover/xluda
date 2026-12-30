@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TESTBED = Path(os.environ.get("CUDA_A770_TESTBED", str(REPO_ROOT / ".testbed")))
-DEFAULT_BIN_DIR = DEFAULT_TESTBED / "build" / "bin" / "Release"
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+
+from compat_suite.paths import DEFAULT_TESTBED, DEFAULT_BIN_DIR
 DEFAULT_RESULTS_DIR = DEFAULT_TESTBED / "results"
 DEFAULT_JSON_OUT = DEFAULT_RESULTS_DIR / "frontier_scorecard.json"
 DEFAULT_MD_OUT = DEFAULT_RESULTS_DIR / "frontier_scorecard.md"
@@ -79,6 +81,7 @@ def _build_env(prepend_dirs: List[str], cache_dir: Optional[Path] = None) -> Dic
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         env["CUDA_A770_CACHE_DIR"] = str(cache_dir)
+    env["CUDA_A770_TESTBED"] = str(DEFAULT_TESTBED)
     return env
 
 
@@ -451,7 +454,7 @@ def _track_faiss_colmap(bin_dir: Path, timeout_scale: float) -> Dict[str, Any]:
 def _track_torch_cu124_native(bin_dir: Path, timeout_scale: float) -> Dict[str, Any]:
     out_json = DEFAULT_RESULTS_DIR / "cu12_binary_probe.json"
     script = REPO_ROOT / "tests" / "pytorch_daily" / "probe_cu12_binary.py"
-    env = _build_env([str(CU12_TORCH_LIB)] + _oneapi_dirs(), DEFAULT_TESTBED / "cache" / "ptx_cu124")
+    env = _build_env([str(CU12_TORCH_LIB), str(bin_dir)] + _oneapi_dirs(), DEFAULT_TESTBED / "cache" / "ptx_cu124")
     rc, out, dt = _run_cmd(
         [str(CU12_PROBE_PY), "-X", "utf8", str(script)],
         env,

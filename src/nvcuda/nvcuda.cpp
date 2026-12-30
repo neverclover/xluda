@@ -1,4 +1,5 @@
 #include "cuda_a770/cuda_types.h"
+#include "cuda_a770/compute_cap.h"
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_ptx_abi.h"
 #include "cuda_a770/a770_log.h"
@@ -430,11 +431,14 @@ struct GraphNode {
 };
 
 struct NvcudaGraph {
+    int device_index = 0;
     std::vector<std::shared_ptr<GraphNode>> nodes;
     std::mutex mtx;
 };
 
 struct NvcudaGraphExec {
+    int device_index = 0;
+    a770_graph_exec_t gpu_exec = nullptr;
     std::vector<std::shared_ptr<GraphNode>> nodes;
     std::mutex mtx;
 };
@@ -644,77 +648,13 @@ void mark_global_written_if_tracked(const void* dst, size_t bytes) {
 }
 
 void detect_process_auto_compute_cap(int* out_major, int* out_minor) {
-    static const std::pair<int, int> kCachedAutoCap = []() -> std::pair<int, int> {
-        wchar_t wpath[4096] = {};
-        DWORD n = GetModuleFileNameW(nullptr, wpath, static_cast<DWORD>(sizeof(wpath) / sizeof(wpath[0]) - 1));
-        if (n > 0) {
-            wpath[n] = L'\0';
-            const wchar_t* base = wpath;
-            for (DWORD i = 0; i < n; ++i) {
-                if (wpath[i] == L'\\' || wpath[i] == L'/') {
-                    base = &wpath[i + 1];
-                }
-            }
-            std::string lower;
-            for (const wchar_t* p = base; *p != L'\0'; ++p) {
-                wchar_t wc = *p;
-                if (wc >= L'A' && wc <= L'Z') {
-                    lower.push_back(static_cast<char>('a' + (wc - L'A')));
-                } else if (wc < 128) {
-                    lower.push_back(static_cast<char>(wc));
-                } else {
-                    lower.push_back('?');
-                }
-            }
-            if (lower.rfind("blender", 0) == 0) {
-                return {8, 7};
-            }
-            if (lower.rfind("llama-", 0) == 0 || lower.rfind("ggml-", 0) == 0) {
-                return {6, 1};
-            }
-        }
-        return {8, 6};
-    }();
-    if (out_major) *out_major = kCachedAutoCap.first;
-    if (out_minor) *out_minor = kCachedAutoCap.second;
+    const auto cc = a770::effective_compute_cap();
+    if (out_major) *out_major = cc.first;
+    if (out_minor) *out_minor = cc.second;
 }
 
 void get_compute_cap(int* out_major, int* out_minor) {
-    int major = 8;
-    int minor = 6;
-    detect_process_auto_compute_cap(&major, &minor);
-
-    char env_buf[128] = {};
-    const char* env = std::getenv("CUDA_A770_COMPUTE_CAP");
-    if (!env || env[0] == '\0') {
-        DWORD n = GetEnvironmentVariableA("CUDA_A770_COMPUTE_CAP", env_buf, sizeof(env_buf));
-        if (n > 0 && n < sizeof(env_buf)) {
-            env = env_buf;
-        }
-    }
-    if (env && env[0] != '\0') {
-        std::string s(env);
-        size_t dot = s.find('.');
-        if (dot != std::string::npos) {
-            int ma = std::atoi(s.substr(0, dot).c_str());
-            int mi = std::atoi(s.substr(dot + 1).c_str());
-            if (ma > 0 && mi >= 0 && mi < 100) {
-                major = ma;
-                minor = mi;
-            }
-        } else {
-            int val = std::atoi(s.c_str());
-            if (val >= 10) {
-                major = val / 10;
-                minor = val % 10;
-            } else if (val > 0) {
-                major = val;
-                minor = 0;
-            }
-        }
-    }
-    if (out_major) *out_major = major;
-    if (out_minor) *out_minor = minor;
+    detect_process_auto_compute_cap(out_major, out_minor);
 }
 
 void ensure_ptx_globals_parsed_locked(NvcudaModule* mod) {
@@ -850,16 +790,20 @@ bool is_live_pool(CUmemoryPool hpool) {
     return g_pools.find(static_cast<NvcudaMemPool*>(hpool)) != g_pools.end();
 }
 
-bool is_live_graph(CUgraph g) {
-    if (!g) return false;
+bool snapshot_graph(NvcudaGraph* g, std::vector<std::shared_ptr<GraphNode>>& nodes, int& device_index) {
     std::shared_lock<std::shared_mutex> lk(g_graph_mtx);
-    return g_graphs.find(static_cast<NvcudaGraph*>(g)) != g_graphs.end();
+    if (g_graphs.find(g) == g_graphs.end()) return false;
+    std::lock_guard<std::mutex> glk(g->mtx);
+    nodes = g->nodes;
+    device_index = g->device_index;
+    return true;
 }
 
-bool is_live_graph_exec(CUgraphExec ge) {
-    if (!ge) return false;
+std::unique_lock<std::mutex> lock_graph_exec(NvcudaGraphExec* ge) {
     std::shared_lock<std::shared_mutex> lk(g_graph_mtx);
-    return g_graph_execs.find(static_cast<NvcudaGraphExec*>(ge)) != g_graph_execs.end();
+    if (g_graph_execs.find(ge) == g_graph_execs.end()) return {};
+    /* Keep the handle registered until the instance lock takes over. */
+    return std::unique_lock<std::mutex>(ge->mtx);
 }
 
 NvcudaStream* get_or_create_default_stream(int dev) {
@@ -886,9 +830,9 @@ NvcudaStream* resolve_stream_obj(CUstream hStream) {
     return nullptr;
 }
 
-a770_stream_t resolve_core_stream(CUstream hStream) {
+a770_stream_t resolve_core_stream(CUstream hStream, bool strict = false) {
     NvcudaStream* s = resolve_stream_obj(hStream);
-    if (!s) return a770_get_default_stream(current_device());
+    if (!s) return strict ? nullptr : a770_get_default_stream(current_device());
     return s->core_stream ? s->core_stream : a770_get_default_stream(s->device);
 }
 
@@ -1184,16 +1128,113 @@ void unpack_kernel_args(
     }
 }
 
-void exec_graph_node(const GraphNode& n, a770_stream_t stream) {
+static bool graph_device_range(const void* ptr, size_t bytes, int device_index) {
+    a770_ptr_info_t info{};
+    if (!ptr || !bytes || a770_query_pointer(ptr, &info) != CUDA_SUCCESS ||
+        info.kind != A770_MEM_DEVICE || info.device_index != device_index ||
+        !info.base_ptr || bytes > info.size) return false;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t base = reinterpret_cast<uintptr_t>(info.base_ptr);
+    return addr >= base && addr - base <= info.size - bytes;
+}
+
+static size_t graph_memset_bytes(const GraphNode& n) {
+    const int elem = n.memset_elem_size;
+    if ((elem != 1 && elem != 2 && elem != 4) || n.memset_count > SIZE_MAX / elem) return 0;
+    return n.memset_count * elem;
+}
+
+static void graph_kernel_arg_ptrs(const GraphNode& n, std::vector<const void*>& ptrs) {
+    ptrs.reserve(n.arg_data.size());
+    for (const auto& arg : n.arg_data) {
+        ptrs.push_back(arg.empty() ? nullptr : static_cast<const void*>(arg.data()));
+    }
+}
+
+static bool try_build_gpu_graph_exec(const std::vector<std::shared_ptr<GraphNode>>& nodes,
+                                     int device_index, a770_graph_exec_t* out_exec) {
+    if (nodes.empty()) return false;
+    std::vector<a770_l0_graph_node_desc_t> descs;
+    descs.reserve(nodes.size());
+    std::vector<std::vector<const void*>> ptr_rows(nodes.size());
+    std::shared_lock<std::shared_mutex> mlk(g_mod_mtx);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& n = nodes[i];
+        if (!n) return false;
+        a770_l0_graph_node_desc_t desc{};
+        switch (n->type) {
+        case CU_GRAPH_NODE_TYPE_KERNEL: {
+            if (!n->func || g_functions.find(n->func) == g_functions.end() || !n->func->core_kernel ||
+                n->arg_data.size() != n->arg_sizes.size() || n->arg_data.size() > UINT32_MAX ||
+                !n->gx || !n->gy || !n->gz || !n->bx || !n->by || !n->bz) return false;
+            auto* mod = n->func->module;
+            if (mod && mod->device != device_index) return false;
+            /* Lazy submodules with mutable globals need a sync before each kernel. */
+            if (mod && mod->lazy_ptx && mod->globals_gen.load(std::memory_order_acquire)) return false;
+            auto& ptrs = ptr_rows[i];
+            graph_kernel_arg_ptrs(*n, ptrs);
+            desc.type = A770_L0_GNODE_KERNEL;
+            desc.kernel = n->func->core_kernel;
+            desc.grid_x = n->gx; desc.grid_y = n->gy; desc.grid_z = n->gz;
+            desc.block_x = n->bx; desc.block_y = n->by; desc.block_z = n->bz;
+            desc.shared_mem_bytes = n->smem;
+            desc.num_args = static_cast<uint32_t>(ptrs.size());
+            desc.has_dynamic_smem_arg = n->uses_dynamic_smem;
+            desc.arg_ptrs = ptrs.empty() ? nullptr : ptrs.data();
+            desc.arg_sizes = n->arg_sizes.empty() ? nullptr : n->arg_sizes.data();
+            break;
+        }
+        case CU_GRAPH_NODE_TYPE_MEMCPY:
+            /* Host transfers must read current host data on every replay. */
+            if (n->kind != cudaMemcpyDeviceToDevice && n->kind != cudaMemcpyDefault) return false;
+            if (!graph_device_range(n->dst, n->bytes, device_index) ||
+                !graph_device_range(n->src, n->bytes, device_index)) return false;
+            desc.type = A770_L0_GNODE_MEMCPY;
+            desc.dst = n->dst;
+            desc.src = n->src;
+            desc.bytes = n->bytes;
+            desc.kind = n->kind;
+            break;
+        case CU_GRAPH_NODE_TYPE_MEMSET:
+            desc.bytes = graph_memset_bytes(*n);
+            if (!graph_device_range(n->dst, desc.bytes, device_index)) return false;
+            desc.type = A770_L0_GNODE_MEMSET;
+            desc.dst = n->dst;
+            desc.memset_val = n->memset_val;
+            desc.memset_elem_size = n->memset_elem_size;
+            desc.memset_count = n->memset_count;
+            break;
+        default:
+            return false;
+        }
+        if (desc.dst) {
+            /* Writes to lazy globals must advance globals_gen on each replay. */
+            std::shared_lock<std::shared_mutex> glk(g_global_ptr_mtx);
+            uintptr_t dst = reinterpret_cast<uintptr_t>(desc.dst);
+            for (const auto& r : g_global_ptr_ranges) {
+                if (r.mod->lazy_ptx && dst < r.end && (dst >= r.start || desc.bytes > r.start - dst)) return false;
+            }
+        }
+        descs.push_back(desc);
+    }
+
+    int rc = a770_graph_exec_create(device_index, descs.data(), descs.size(), out_exec);
+    if (rc == CUDA_SUCCESS) return true;
+    A770_WARN("a770_graph_exec_create failed (rc=%d), using per-node replay", rc);
+    *out_exec = nullptr;
+    return false;
+}
+
+int exec_graph_node(const GraphNode& n, a770_stream_t stream) {
     switch (n.type) {
     case CU_GRAPH_NODE_TYPE_KERNEL: {
-        if (!n.func || !n.func->core_kernel) break;
+        std::shared_lock<std::shared_mutex> mlk(g_mod_mtx);
+        if (g_functions.find(n.func) == g_functions.end() || !n.func->core_kernel) return CUDA_ERROR_INVALID_HANDLE;
+        if (n.arg_data.size() != n.arg_sizes.size()) return CUDA_ERROR_INVALID_VALUE;
         std::vector<const void*> ptrs;
-        ptrs.reserve(n.arg_data.size());
-        for (const auto& v : n.arg_data) {
-            ptrs.push_back(v.empty() ? nullptr : v.data());
-        }
-        a770_kernel_launch(
+        graph_kernel_arg_ptrs(n, ptrs);
+        sync_submodule_globals_if_needed(n.func, stream);
+        return map_core_err(a770_kernel_launch(
             n.func->core_kernel,
             n.gx, n.gy, n.gz,
             n.bx, n.by, n.bz,
@@ -1202,40 +1243,42 @@ void exec_graph_node(const GraphNode& n, a770_stream_t stream) {
             ptrs.empty() ? nullptr : ptrs.data(),
             n.arg_sizes.empty() ? nullptr : n.arg_sizes.data(),
             static_cast<uint32_t>(ptrs.size()),
-            n.uses_dynamic_smem);
-        break;
+            n.uses_dynamic_smem));
     }
     case CU_GRAPH_NODE_TYPE_MEMCPY:
-        a770_memcpy_async(n.dst, n.src, n.bytes, n.kind, stream);
-        break;
-    case CU_GRAPH_NODE_TYPE_MEMSET:
+        mark_global_written_if_tracked(n.dst, n.bytes);
+        return map_core_err(a770_memcpy_async(n.dst, n.src, n.bytes, n.kind, stream));
+    case CU_GRAPH_NODE_TYPE_MEMSET: {
+        size_t bytes = graph_memset_bytes(n);
+        if (!bytes) return CUDA_ERROR_INVALID_VALUE;
+        mark_global_written_if_tracked(n.dst, bytes);
         if (n.memset_elem_size == 1) {
-            a770_memset_async(n.dst, static_cast<uint8_t>(n.memset_val), n.memset_count, stream);
+            return map_core_err(a770_memset_async(n.dst, static_cast<uint8_t>(n.memset_val), n.memset_count, stream));
         } else if (n.memset_elem_size == 2) {
-            a770_memset_d16_async(n.dst, static_cast<uint16_t>(n.memset_val), n.memset_count, stream);
-        } else if (n.memset_elem_size == 4) {
-            a770_memset_d32_async(n.dst, n.memset_val, n.memset_count, stream);
+            return map_core_err(a770_memset_d16_async(n.dst, static_cast<uint16_t>(n.memset_val), n.memset_count, stream));
         }
-        break;
-    case CU_GRAPH_NODE_TYPE_HOST:
-        if (n.host_fn) {
-            a770_stream_synchronize(stream);
-            n.host_fn(n.user_data);
-        }
-        break;
+        return map_core_err(a770_memset_d32_async(n.dst, n.memset_val, n.memset_count, stream));
+    }
+    case CU_GRAPH_NODE_TYPE_HOST: {
+        if (!n.host_fn) return CUDA_ERROR_INVALID_VALUE;
+        int rc = a770_stream_synchronize(stream);
+        if (rc != CUDA_SUCCESS) return map_core_err(rc);
+        n.host_fn(n.user_data);
+        return CUDA_SUCCESS;
+    }
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
-        if (n.event && n.event->core_event) {
-            a770_event_record(n.event->core_event, stream);
+    case CU_GRAPH_NODE_TYPE_WAIT_EVENT: {
+        std::shared_lock<std::shared_mutex> elk(g_event_mtx);
+        if (g_events.find(n.event) == g_events.end() || !n.event->core_event) return CUDA_ERROR_INVALID_HANDLE;
+        if (n.type == CU_GRAPH_NODE_TYPE_EVENT_RECORD) {
+            return map_core_err(a770_event_record(n.event->core_event, stream));
         }
-        break;
-    case CU_GRAPH_NODE_TYPE_WAIT_EVENT:
-        if (n.event && n.event->core_event) {
-            a770_stream_wait_event(stream, n.event->core_event);
-        }
-        break;
+        return map_core_err(a770_stream_wait_event(stream, n.event->core_event));
+    }
     default:
         break;
     }
+    return CUDA_SUCCESS;
 }
 
 /* =========================================================================
@@ -1473,7 +1516,7 @@ static CUresult integrity_check(uint32_t version, uint64_t unix_seconds, uint64_
         result[1] = 0x8ED383AA1F4CD1E8ULL;
         return CUDA_SUCCESS;
     }
-    int drv_ver = 12090;
+    int drv_ver = CUDA_A770_DRIVER_VERSION;
     cuDriverGetVersion(&drv_ver);
 
     uint8_t acc[66] = {};
@@ -1640,7 +1683,7 @@ CUresult cuDriverGetVersion(int* driverVersion) {
             int v = std::atoi(env);
             if (v >= 10000 && v <= 99999) return v;
         }
-        return 12090; /* CUDA 12.9 backward-compatible driver report */
+        return CUDA_A770_DRIVER_VERSION;
     }();
     *driverVersion = kVer;
     return CUDA_SUCCESS;
@@ -1875,16 +1918,11 @@ CUresult cuDeviceGetAttribute(int* pi, int attrib, CUdevice dev) {
     case 72: /* MAXIMUM_TEXTURE2D_LINEAR_PITCH */ *pi = 134217728; break;
     case 73: /* MAXIMUM_TEXTURE2D_MIPMAPPED_WIDTH */ *pi = 32768; break;
     case 74: /* MAXIMUM_TEXTURE2D_MIPMAPPED_HEIGHT */ *pi = 32768; break;
-    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: {
-        int ma = 8, mi = 6;
-        get_compute_cap(&ma, &mi);
-        *pi = ma;
-        break;
-    }
+    case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR:
     case CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: {
-        int ma = 8, mi = 6;
+        int ma = 0, mi = 0;
         get_compute_cap(&ma, &mi);
-        *pi = mi;
+        *pi = (attrib == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) ? ma : mi;
         break;
     }
     case 77: /* MAXIMUM_TEXTURE1D_MIPMAPPED_WIDTH */ *pi = 32768; break;
@@ -4110,6 +4148,7 @@ CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
     std::lock_guard<std::mutex> lk(s->mtx);
     if (s->capturing) return CUDA_ERROR_INVALID_VALUE;
     auto* g = new NvcudaGraph();
+    g->device_index = s->device;
     {
         std::unique_lock<std::shared_mutex> glk(g_graph_mtx);
         g_graphs.insert(g);
@@ -4242,6 +4281,7 @@ CUresult cuGraphCreate(CUgraph* phGraph, unsigned int flags) {
     (void)flags;
     if (!phGraph) return CUDA_ERROR_INVALID_VALUE;
     auto* g = new NvcudaGraph();
+    g->device_index = current_device();
     {
         std::unique_lock<std::shared_mutex> lk(g_graph_mtx);
         g_graphs.insert(g);
@@ -4265,18 +4305,15 @@ CUresult cuGraphDestroy(CUgraph hGraph) {
 CUresult cuGraphInstantiateWithFlags(CUgraphExec* phGraphExec, CUgraph hGraph, unsigned long long flags) {
     (void)flags;
     if (!phGraphExec) return CUDA_ERROR_INVALID_VALUE;
-    if (!is_live_graph(hGraph)) return CUDA_ERROR_INVALID_HANDLE;
     auto* g = static_cast<NvcudaGraph*>(hGraph);
-    auto* ge = new NvcudaGraphExec();
-    {
-        std::lock_guard<std::mutex> glk(g->mtx);
-        ge->nodes = g->nodes;
-    }
+    auto ge = std::make_unique<NvcudaGraphExec>();
+    if (!snapshot_graph(g, ge->nodes, ge->device_index)) return CUDA_ERROR_INVALID_HANDLE;
+    try_build_gpu_graph_exec(ge->nodes, ge->device_index, &ge->gpu_exec);
     {
         std::unique_lock<std::shared_mutex> lk(g_graph_mtx);
-        g_graph_execs.insert(ge);
+        g_graph_execs.insert(ge.get());
     }
-    *phGraphExec = ge;
+    *phGraphExec = ge.release();
     return CUDA_SUCCESS;
 }
 
@@ -4292,16 +4329,22 @@ CUresult cuGraphInstantiate(CUgraphExec* phGraphExec, CUgraph hGraph, CUgraphNod
 }
 
 CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
-    if (!is_live_graph_exec(hGraphExec)) return CUDA_ERROR_INVALID_HANDLE;
     auto* ge = static_cast<NvcudaGraphExec*>(hGraphExec);
+    std::shared_lock<std::shared_mutex> glk(g_graph_mtx);
+    if (g_graph_execs.find(ge) == g_graph_execs.end()) return CUDA_ERROR_INVALID_HANDLE;
+    std::lock_guard<std::mutex> lk(ge->mtx);
     a770_stream_t cs = resolve_core_stream(hStream);
-    std::vector<std::shared_ptr<GraphNode>> snapshot;
-    {
-        std::lock_guard<std::mutex> lk(ge->mtx);
-        snapshot = ge->nodes;
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    if (ge->gpu_exec) {
+        int rc = a770_graph_exec_launch(ge->gpu_exec, cs);
+        if (rc == CUDA_SUCCESS) return CUDA_SUCCESS;
+        /* Only NOT_SUPPORTED guarantees that no work was submitted. */
+        if (rc != CUDA_ERROR_NOT_SUPPORTED) return map_core_err(rc);
     }
-    for (const auto& node : snapshot) {
-        if (node) exec_graph_node(*node, cs);
+    for (const auto& node : ge->nodes) {
+        if (!node) return CUDA_ERROR_INVALID_VALUE;
+        int rc = exec_graph_node(*node, cs);
+        if (rc != CUDA_SUCCESS) return rc;
     }
     return CUDA_SUCCESS;
 }
@@ -4314,23 +4357,31 @@ CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
         if (g_graph_execs.find(ge) == g_graph_execs.end()) return CUDA_ERROR_INVALID_HANDLE;
         g_graph_execs.erase(ge);
     }
+    {
+        std::lock_guard<std::mutex> lk(ge->mtx);
+        if (ge->gpu_exec) {
+            a770_graph_exec_destroy(ge->gpu_exec);
+            ge->gpu_exec = nullptr;
+        }
+    }
     delete ge;
     return CUDA_SUCCESS;
 }
 
 CUresult cuGraphExecUpdate_v2(CUgraphExec hGraphExec, CUgraph hGraph, void* resultInfo) {
-    if (!is_live_graph_exec(hGraphExec) || !is_live_graph(hGraph)) return CUDA_ERROR_INVALID_HANDLE;
     auto* ge = static_cast<NvcudaGraphExec*>(hGraphExec);
     auto* g = static_cast<NvcudaGraph*>(hGraph);
     std::vector<std::shared_ptr<GraphNode>> nodes;
-    {
-        std::lock_guard<std::mutex> glk(g->mtx);
-        nodes = g->nodes;
-    }
-    {
-        std::lock_guard<std::mutex> elk(ge->mtx);
-        ge->nodes = std::move(nodes);
-    }
+    int device_index = 0;
+    if (!snapshot_graph(g, nodes, device_index)) return CUDA_ERROR_INVALID_HANDLE;
+    auto lk = lock_graph_exec(ge);
+    if (!lk) return CUDA_ERROR_INVALID_HANDLE;
+    a770_graph_exec_t new_gpu = nullptr;
+    try_build_gpu_graph_exec(nodes, device_index, &new_gpu);
+    if (ge->gpu_exec) a770_graph_exec_destroy(ge->gpu_exec);
+    ge->gpu_exec = new_gpu;
+    ge->device_index = device_index;
+    ge->nodes = std::move(nodes);
     if (resultInfo) {
         std::memset(resultInfo, 0, sizeof(int)); /* CU_GRAPH_EXEC_UPDATE_SUCCESS = 0 */
     }
@@ -4342,8 +4393,9 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode* 
 }
 
 CUresult cuGraphGetNodes(CUgraph hGraph, CUgraphNode* nodes, size_t* numNodes) {
-    if (!is_live_graph(hGraph) || !numNodes) return CUDA_ERROR_INVALID_HANDLE;
     auto* g = static_cast<NvcudaGraph*>(hGraph);
+    std::shared_lock<std::shared_mutex> glk(g_graph_mtx);
+    if (!numNodes || g_graphs.find(g) == g_graphs.end()) return CUDA_ERROR_INVALID_HANDLE;
     std::lock_guard<std::mutex> lk(g->mtx);
     if (!nodes) {
         *numNodes = g->nodes.size();
@@ -5293,7 +5345,7 @@ void* lookup_proc_address(const char* symbol) {
         PROC_ENTRY(cuLibraryGetKernelCount),
         PROC_ENTRY(cuOccupancyAvailableDynamicSMemPerBlock),
         PROC_ENTRY(cuStreamGetCaptureInfo_v2),
-        PROC_ALIAS("cuStreamGetCaptureInfo", cuStreamGetCaptureInfo_v2),
+        PROC_ENTRY(cuStreamGetCaptureInfo),
         PROC_ENTRY(cuGraphCreate),
         PROC_ENTRY(cuGraphDestroy),
         PROC_ENTRY(cuGraphInstantiate),
@@ -5301,7 +5353,7 @@ void* lookup_proc_address(const char* symbol) {
         PROC_ENTRY(cuGraphLaunch),
         PROC_ENTRY(cuGraphExecDestroy),
         PROC_ENTRY(cuGraphExecUpdate_v2),
-        PROC_ALIAS("cuGraphExecUpdate", cuGraphExecUpdate_v2),
+        PROC_ENTRY(cuGraphExecUpdate),
         PROC_ENTRY(cuGraphGetNodes),
         PROC_ENTRY(cuGraphNodeGetType),
         PROC_ENTRY(cuEventCreate),

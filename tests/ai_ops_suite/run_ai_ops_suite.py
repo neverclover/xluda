@@ -26,8 +26,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+
+from compat_suite.paths import DEFAULT_TESTBED
+
 SUITE_DIR = Path(__file__).resolve().parent
-DEFAULT_TESTBED = Path(os.environ.get("CUDA_A770_TESTBED", str(REPO_ROOT / ".testbed")))
 DEFAULT_RESULTS_DIR = DEFAULT_TESTBED / "results"
 DEFAULT_AI_OPS_DIR = DEFAULT_RESULTS_DIR / "ai_ops"
 DEFAULT_JSON_OUT = DEFAULT_RESULTS_DIR / "ai_ops_scorecard.json"
@@ -72,6 +76,7 @@ def _run_track(
 
     script = SUITE_DIR / script_name
     env = os.environ.copy()
+    env["CUDA_A770_TESTBED"] = str(DEFAULT_TESTBED)
     py_path = str(REPO_ROOT / "python")
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{py_path}{os.pathsep}{existing_pp}" if existing_pp else py_path

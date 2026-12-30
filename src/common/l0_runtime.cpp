@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -336,6 +337,18 @@ struct a770_stream_s {
         update_active_flag_locked();
     }
 
+    ze_result_t reclaim_ring_slot_locked(int r) {
+        if (!ring_in_flight[r]) return ZE_RESULT_SUCCESS;
+        ze_result_t res = zeFenceHostSynchronize(ring_fence[r], UINT64_MAX);
+        if (res != ZE_RESULT_SUCCESS) return res;
+        res = zeCommandListReset(ring_cl[r]);
+        if (res != ZE_RESULT_SUCCESS) return res;
+        ring_in_flight[r] = false;
+        if (in_flight_count > 0) --in_flight_count;
+        if (in_flight_count == 0) update_active_flag_locked();
+        return ZE_RESULT_SUCCESS;
+    }
+
     ze_result_t flush_ring_locked() {
         if (!use_batch_ring || pending_cmds == 0) return ZE_RESULT_SUCCESS;
         ze_command_list_handle_t cl = ring_cl[cur_slot];
@@ -355,14 +368,9 @@ struct a770_stream_s {
         }
         pending_cmds = 0;
         cur_slot = (cur_slot + 1) % kRingSlots;
-        if (ring_in_flight[cur_slot]) {
-            zeFenceHostSynchronize(ring_fence[cur_slot], UINT64_MAX);
-            zeCommandListReset(ring_cl[cur_slot]);
-            ring_in_flight[cur_slot] = false;
-            if (in_flight_count > 0) --in_flight_count;
-        }
+        r = reclaim_ring_slot_locked(cur_slot);
         update_active_flag_locked();
-        return ZE_RESULT_SUCCESS;
+        return r;
     }
 
     void drain_sycl_before_ring() {
@@ -381,8 +389,11 @@ struct a770_stream_s {
         update_active_flag_locked();
     }
 
-    ze_command_list_handle_t prepare_append_locked() {
-        if (!use_batch_ring) return cmdlist;
+    ze_result_t prepare_append_locked(ze_command_list_handle_t& cl) {
+        if (!use_batch_ring) {
+            cl = cmdlist;
+            return ZE_RESULT_SUCCESS;
+        }
         if (sycl_dirty.load(std::memory_order_relaxed)) {
             if (cmdlist) {
                 zeCommandListHostSynchronize(cmdlist, UINT64_MAX);
@@ -390,7 +401,11 @@ struct a770_stream_s {
             sycl_dirty.store(false, std::memory_order_release);
             update_active_flag_locked();
         }
-        return ring_cl[cur_slot];
+        // Graph replay advances cur_slot without waiting on the next slot.
+        ze_result_t res = reclaim_ring_slot_locked(cur_slot);
+        if (res != ZE_RESULT_SUCCESS) return res;
+        cl = ring_cl[cur_slot];
+        return ZE_RESULT_SUCCESS;
     }
 
     void note_appended_locked(bool force_flush = false) {
@@ -513,6 +528,7 @@ struct a770_event_s {
 };
 
 struct a770_module_s {
+    std::atomic<uint32_t> refs{1};
     int device_index = 0;
     ze_module_handle_t ze_mod = nullptr;
     std::atomic<bool> has_indirect_globals{false};
@@ -529,9 +545,11 @@ struct a770_kernel_s {
         alignas(8) uint8_t bytes[kMaxCachedArgBytes]{};
     };
 
+    std::atomic<uint32_t> refs{1};
     int device_index = 0;
     a770_module_t mod = nullptr;
     ze_kernel_handle_t ze_kernel = nullptr;
+    char name[256]{};
     std::mutex launch_mu;
     uint32_t last_bx = 0;
     uint32_t last_by = 0;
@@ -541,7 +559,22 @@ struct a770_kernel_s {
     uint64_t arg_cache_epoch = 0;
     CachedArgSlot arg_cache[kMaxCachedArgs]{};
     bool dyn_smem_set = false;
+    uint32_t last_dyn_smem_index = 0;
     uint32_t last_dyn_smem_bytes = 0;
+};
+
+struct a770_graph_exec_s {
+    static constexpr int kSlots = 8;
+
+    int device_index = 0;
+    ze_command_list_handle_t cl[kSlots]{};
+    ze_event_pool_handle_t ev_pool = nullptr;
+    ze_event_handle_t ev[kSlots]{};
+    bool ev_armed[kSlots]{};
+    int next_slot = 0;
+    std::mutex mu;
+    std::vector<a770_kernel_t> retained_kernels;
+    std::vector<uint32_t> fill_patterns;
 };
 
 struct a770_mempool_s {
@@ -553,6 +586,28 @@ struct a770_mempool_s {
 };
 
 namespace {
+
+static void module_retain(a770_module_t mod) {
+    mod->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void module_release(a770_module_t mod) {
+    if (!mod || mod->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (mod->ze_mod) zeModuleDestroy(mod->ze_mod);
+    delete mod;
+}
+
+static void kernel_retain(a770_kernel_t kernel) {
+    kernel->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void kernel_release(a770_kernel_t kernel) {
+    if (!kernel || kernel->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (kernel->ze_kernel) zeKernelDestroy(kernel->ze_kernel);
+    a770_module_t mod = kernel->mod;
+    delete kernel;
+    module_release(mod);
+}
 
 struct DeviceState {
     int index = 0;
@@ -2227,7 +2282,9 @@ A770_CORE_API int a770_mem_prefetch_async(const void* ptr, size_t bytes, int dev
     ze_result_t res;
     {
         std::lock_guard<std::mutex> lk(s->ring_mu);
-        ze_command_list_handle_t cl = s->prepare_append_locked();
+        ze_command_list_handle_t cl;
+        res = s->prepare_append_locked(cl);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
         res = zeCommandListAppendMemoryPrefetch(cl, ptr, bytes);
         if (res == ZE_RESULT_SUCCESS) {
             s->note_appended_locked();
@@ -2550,8 +2607,10 @@ A770_CORE_API int a770_memcpy_async(void* dst, const void* src, size_t bytes, in
     s->drain_sycl_before_ring();
     if (dst_usm && src_usm) {
         std::lock_guard<std::mutex> lk(s->ring_mu);
-        ze_command_list_handle_t cl = s->prepare_append_locked();
-        ze_result_t res = zeCommandListAppendMemoryCopy(cl, dst, src, bytes, nullptr, 0, nullptr);
+        ze_command_list_handle_t cl;
+        ze_result_t res = s->prepare_append_locked(cl);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        res = zeCommandListAppendMemoryCopy(cl, dst, src, bytes, nullptr, 0, nullptr);
         if (res == ZE_RESULT_SUCCESS) {
             if (force_launch_barrier_enabled()) zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
             s->note_appended_locked();
@@ -2581,8 +2640,10 @@ A770_CORE_API int a770_memcpy_async(void* dst, const void* src, size_t bytes, in
         std::memcpy(stage_ptr, src, bytes);
         s->stage_offset += aligned;
 
-        ze_command_list_handle_t cl = s->prepare_append_locked();
-        ze_result_t res = zeCommandListAppendMemoryCopy(cl, dst, stage_ptr, bytes, nullptr, 0, nullptr);
+        ze_command_list_handle_t cl;
+        ze_result_t res = s->prepare_append_locked(cl);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        res = zeCommandListAppendMemoryCopy(cl, dst, stage_ptr, bytes, nullptr, 0, nullptr);
         if (res == ZE_RESULT_SUCCESS) {
             if (force_launch_barrier_enabled()) zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
             s->note_appended_locked();
@@ -2647,8 +2708,10 @@ A770_CORE_API int a770_memcpy_2d_async(void* dst, size_t dpitch, const void* src
         reg.depth = 0; // 2D copy
         if (both_usm && st->use_batch_ring) {
             std::lock_guard<std::mutex> lk(st->ring_mu);
-            ze_command_list_handle_t cl = st->prepare_append_locked();
-            ze_result_t res = zeCommandListAppendMemoryCopyRegion(
+            ze_command_list_handle_t cl;
+            ze_result_t res = st->prepare_append_locked(cl);
+            if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+            res = zeCommandListAppendMemoryCopyRegion(
                 cl, dst, &reg, static_cast<uint32_t>(dpitch), 0,
                 src, &reg, static_cast<uint32_t>(spitch), 0,
                 nullptr, 0, nullptr);
@@ -2688,8 +2751,10 @@ A770_CORE_API int a770_memset_async(void* dst, uint8_t val, size_t bytes, a770_s
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_DEVICE;
     s->drain_sycl_before_ring();
     std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl = s->prepare_append_locked();
-    ze_result_t res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), bytes, nullptr, 0, nullptr);
+    ze_command_list_handle_t cl;
+    ze_result_t res = s->prepare_append_locked(cl);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), bytes, nullptr, 0, nullptr);
     if (res == ZE_RESULT_SUCCESS) {
         if (!s->in_order || force_launch_barrier_enabled()) {
             zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
@@ -2712,8 +2777,10 @@ A770_CORE_API int a770_memset_d16_async(void* dst, uint16_t val, size_t count, a
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_DEVICE;
     s->drain_sycl_before_ring();
     std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl = s->prepare_append_locked();
-    ze_result_t res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), count * sizeof(uint16_t), nullptr, 0, nullptr);
+    ze_command_list_handle_t cl;
+    ze_result_t res = s->prepare_append_locked(cl);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), count * sizeof(uint16_t), nullptr, 0, nullptr);
     if (res == ZE_RESULT_SUCCESS) {
         if (!s->in_order || force_launch_barrier_enabled()) {
             zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
@@ -2736,8 +2803,10 @@ A770_CORE_API int a770_memset_d32_async(void* dst, uint32_t val, size_t count, a
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_DEVICE;
     s->drain_sycl_before_ring();
     std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl = s->prepare_append_locked();
-    ze_result_t res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), count * sizeof(uint32_t), nullptr, 0, nullptr);
+    ze_command_list_handle_t cl;
+    ze_result_t res = s->prepare_append_locked(cl);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeCommandListAppendMemoryFill(cl, dst, &val, sizeof(val), count * sizeof(uint32_t), nullptr, 0, nullptr);
     if (res == ZE_RESULT_SUCCESS) {
         if (!s->in_order || force_launch_barrier_enabled()) {
             zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
@@ -2823,8 +2892,10 @@ A770_CORE_API int a770_stream_wait_event(a770_stream_t stream, a770_event_t even
     if (!event->recorded.load(std::memory_order_acquire)) return CUDA_SUCCESS;
     ze_event_handle_t ev = event->slot.ze_ev;
     std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl = s->prepare_append_locked();
-    ze_result_t res = zeCommandListAppendWaitOnEvents(cl, 1, &ev);
+    ze_command_list_handle_t cl;
+    ze_result_t res = s->prepare_append_locked(cl);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeCommandListAppendWaitOnEvents(cl, 1, &ev);
     if (res == ZE_RESULT_SUCCESS) {
         s->note_appended_locked();
     }
@@ -2880,9 +2951,10 @@ A770_CORE_API int a770_event_record(a770_event_t event, a770_stream_t stream) {
     }
 
     std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl = s->prepare_append_locked();
+    ze_command_list_handle_t cl;
+    ze_result_t res = s->prepare_append_locked(cl);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
     zeEventHostReset(event->slot.ze_ev);
-    ze_result_t res;
     if (!event->slot.timing && s->in_order) {
         res = zeCommandListAppendSignalEvent(cl, event->slot.ze_ev);
     } else {
@@ -2995,14 +3067,8 @@ A770_CORE_API int a770_module_create_from_binary(int device_index, const void* d
 }
 
 A770_CORE_API int a770_module_destroy(a770_module_t mod) {
-    if (!mod) return CUDA_SUCCESS;
-    ze_result_t res = ZE_RESULT_SUCCESS;
-    if (mod->ze_mod) {
-        res = zeModuleDestroy(mod->ze_mod);
-        mod->ze_mod = nullptr;
-    }
-    delete mod;
-    return ze_to_status(res);
+    module_release(mod);
+    return CUDA_SUCCESS;
 }
 
 A770_CORE_API int a770_module_get_kernel(a770_module_t mod, const char* name, a770_kernel_t* out_kernel) {
@@ -3032,9 +3098,11 @@ A770_CORE_API int a770_module_get_kernel(a770_module_t mod, const char* name, a7
     }
 
     auto* k = new a770_kernel_s();
+    module_retain(mod);
     k->device_index = mod->device_index;
     k->mod = mod;
     k->ze_kernel = hk;
+    copy_cstr(k->name, sizeof(k->name), name);
     k->indirect_flags_applied = init_flags;
     *out_kernel = k;
     return CUDA_SUCCESS;
@@ -3088,14 +3156,8 @@ A770_CORE_API int a770_module_get_global(a770_module_t mod, const char* name, vo
 }
 
 A770_CORE_API int a770_kernel_destroy(a770_kernel_t kernel) {
-    if (!kernel) return CUDA_SUCCESS;
-    ze_result_t res = ZE_RESULT_SUCCESS;
-    if (kernel->ze_kernel) {
-        res = zeKernelDestroy(kernel->ze_kernel);
-        kernel->ze_kernel = nullptr;
-    }
-    delete kernel;
-    return ze_to_status(res);
+    kernel_release(kernel);
+    return CUDA_SUCCESS;
 }
 
 A770_CORE_API int a770_kernel_get_properties(a770_kernel_t kernel, uint32_t* out_num_args,
@@ -3129,6 +3191,95 @@ A770_CORE_API int a770_kernel_get_properties(a770_kernel_t kernel, uint32_t* out
     return CUDA_SUCCESS;
 }
 
+// Keep launch_mu held through AppendLaunchKernel, which captures the kernel state.
+static int set_kernel_launch_state_locked(
+    a770_kernel_t kernel, DeviceState* dev,
+    uint32_t bx, uint32_t by, uint32_t bz, uint32_t shared_mem_bytes,
+    const void* const* arg_ptrs, const size_t* arg_sizes,
+    uint32_t num_args, int has_dynamic_smem_arg) {
+    uint32_t desired_indirect = compute_desired_indirect_flags(dev, kernel->mod);
+    uint32_t missing_indirect = desired_indirect & ~kernel->indirect_flags_applied;
+    if (missing_indirect != 0) {
+        uint32_t merged = kernel->indirect_flags_applied | desired_indirect;
+        ze_result_t ires = zeKernelSetIndirectAccess(kernel->ze_kernel, merged);
+        if (ires == ZE_RESULT_SUCCESS) {
+            kernel->indirect_flags_applied = merged;
+        } else {
+            A770_WARN("zeKernelSetIndirectAccess(lazy upgrade 0x%x) failed: 0x%x", merged, (unsigned)ires);
+        }
+    }
+
+    if (!kernel->group_size_set ||
+        kernel->last_bx != bx || kernel->last_by != by || kernel->last_bz != bz) {
+        ze_result_t gres = zeKernelSetGroupSize(kernel->ze_kernel, bx, by, bz);
+        if (gres != ZE_RESULT_SUCCESS) {
+            kernel->group_size_set = false;
+            A770_WARN("a770_kernel_launch('%s') zeKernelSetGroupSize block=(%u,%u,%u) num_args=%u l0=0x%x",
+                      kernel->name, bx, by, bz, num_args, (unsigned)gres);
+            return ze_to_status(gres);
+        }
+        kernel->last_bx = bx;
+        kernel->last_by = by;
+        kernel->last_bz = bz;
+        kernel->group_size_set = true;
+    }
+
+    const bool use_arg_cache = !arg_cache_disabled();
+    if (use_arg_cache) {
+        uint64_t cur_free_ep = g_usm_free_epoch.load(std::memory_order_acquire);
+        if (kernel->arg_cache_epoch != cur_free_ep) {
+            for (uint32_t i = 0; i < a770_kernel_s::kMaxCachedArgs; ++i) {
+                kernel->arg_cache[i].valid = false;
+            }
+            kernel->arg_cache_epoch = cur_free_ep;
+        }
+    }
+
+    if (kernel->dyn_smem_set && kernel->last_dyn_smem_index < num_args) {
+        kernel->dyn_smem_set = false;
+    }
+    for (uint32_t i = 0; i < num_args; ++i) {
+        size_t asz = arg_sizes ? arg_sizes[i] : 0;
+        const void* aptr = arg_ptrs ? arg_ptrs[i] : nullptr;
+        auto* slot = i < a770_kernel_s::kMaxCachedArgs ? &kernel->arg_cache[i] : nullptr;
+        bool cacheable = use_arg_cache && slot && asz > 0 && asz <= a770_kernel_s::kMaxCachedArgBytes;
+        if (cacheable && slot->valid && slot->size == asz && slot->was_null == (aptr == nullptr) &&
+            (!aptr || std::memcmp(slot->bytes, aptr, asz) == 0)) {
+            continue;
+        }
+
+        if (slot) slot->valid = false;
+        ze_result_t ares = zeKernelSetArgumentValue(kernel->ze_kernel, i, asz, aptr);
+        if (ares != ZE_RESULT_SUCCESS) {
+            A770_WARN("a770_kernel_launch('%s') zeKernelSetArgumentValue arg=%u size=%zu num_args=%u l0=0x%x",
+                      kernel->name, i, asz, num_args, (unsigned)ares);
+            return ze_to_status(ares);
+        }
+        if (cacheable) {
+            slot->size = asz;
+            slot->was_null = (aptr == nullptr);
+            if (aptr) std::memcpy(slot->bytes, aptr, asz);
+            slot->valid = true;
+        }
+    }
+
+    if (has_dynamic_smem_arg && (!use_arg_cache || !kernel->dyn_smem_set ||
+        kernel->last_dyn_smem_index != num_args || kernel->last_dyn_smem_bytes != shared_mem_bytes)) {
+        if (num_args < a770_kernel_s::kMaxCachedArgs) kernel->arg_cache[num_args].valid = false;
+        ze_result_t sres = zeKernelSetArgumentValue(kernel->ze_kernel, num_args, shared_mem_bytes, nullptr);
+        if (sres != ZE_RESULT_SUCCESS) {
+            kernel->dyn_smem_set = false;
+            A770_WARN("a770_kernel_launch('%s') zeKernelSetArgumentValue dynamic_smem idx=%u bytes=%u l0=0x%x",
+                      kernel->name, num_args, shared_mem_bytes, (unsigned)sres);
+            return ze_to_status(sres);
+        }
+        kernel->dyn_smem_set = true;
+        kernel->last_dyn_smem_index = num_args;
+        kernel->last_dyn_smem_bytes = shared_mem_bytes;
+    }
+    return CUDA_SUCCESS;
+}
+
 A770_CORE_API int a770_kernel_launch(
     a770_kernel_t kernel,
     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
@@ -3152,112 +3303,19 @@ A770_CORE_API int a770_kernel_launch(
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_HANDLE;
 
     std::lock_guard<std::mutex> lk(kernel->launch_mu);
-
     DeviceState* dev = rt.get_device(kernel->device_index);
-    uint32_t desired_indirect = compute_desired_indirect_flags(dev, kernel->mod);
-    uint32_t missing_indirect = desired_indirect & ~kernel->indirect_flags_applied;
-    if (missing_indirect != 0) {
-        uint32_t merged = kernel->indirect_flags_applied | desired_indirect;
-        ze_result_t ires = zeKernelSetIndirectAccess(kernel->ze_kernel, merged);
-        if (ires == ZE_RESULT_SUCCESS) {
-            kernel->indirect_flags_applied = merged;
-        } else {
-            A770_WARN("zeKernelSetIndirectAccess(lazy upgrade 0x%x) failed: 0x%x", merged, (unsigned)ires);
-        }
-    }
-
-    if (!kernel->group_size_set ||
-        kernel->last_bx != block_x ||
-        kernel->last_by != block_y ||
-        kernel->last_bz != block_z) {
-        ze_result_t gres = zeKernelSetGroupSize(kernel->ze_kernel, block_x, block_y, block_z);
-        if (gres != ZE_RESULT_SUCCESS) {
-            return ze_to_status(gres);
-        }
-        kernel->last_bx = block_x;
-        kernel->last_by = block_y;
-        kernel->last_bz = block_z;
-        kernel->group_size_set = true;
-    }
-
-    const bool use_arg_cache = !arg_cache_disabled();
-    if (use_arg_cache) {
-        uint64_t cur_free_ep = g_usm_free_epoch.load(std::memory_order_acquire);
-        if (kernel->arg_cache_epoch != cur_free_ep) {
-            for (uint32_t i = 0; i < a770_kernel_s::kMaxCachedArgs; ++i) {
-                kernel->arg_cache[i].valid = false;
-            }
-            kernel->arg_cache_epoch = cur_free_ep;
-        }
-    }
-
-    for (uint32_t i = 0; i < num_args; ++i) {
-        size_t asz = arg_sizes ? arg_sizes[i] : 0;
-        const void* aptr = arg_ptrs ? arg_ptrs[i] : nullptr;
-
-        if (use_arg_cache && i < a770_kernel_s::kMaxCachedArgs &&
-            asz > 0 && asz <= a770_kernel_s::kMaxCachedArgBytes) {
-            auto& slot = kernel->arg_cache[i];
-            if (aptr != nullptr) {
-                if (slot.valid && !slot.was_null && slot.size == asz &&
-                    std::memcmp(slot.bytes, aptr, asz) == 0) {
-                    continue;
-                }
-                ze_result_t ares = zeKernelSetArgumentValue(kernel->ze_kernel, i, asz, aptr);
-                if (ares != ZE_RESULT_SUCCESS) {
-                    slot.valid = false;
-                    A770_WARN("zeKernelSetArgumentValue(arg=%u, size=%zu) failed: 0x%x", i, asz, (unsigned)ares);
-                    return ze_to_status(ares);
-                }
-                slot.valid = true;
-                slot.was_null = false;
-                slot.size = asz;
-                std::memcpy(slot.bytes, aptr, asz);
-                continue;
-            } else {
-                if (slot.valid && slot.was_null && slot.size == asz) {
-                    continue;
-                }
-                ze_result_t ares = zeKernelSetArgumentValue(kernel->ze_kernel, i, asz, nullptr);
-                if (ares != ZE_RESULT_SUCCESS) {
-                    slot.valid = false;
-                    A770_WARN("zeKernelSetArgumentValue(arg=%u, size=%zu) failed: 0x%x", i, asz, (unsigned)ares);
-                    return ze_to_status(ares);
-                }
-                slot.valid = true;
-                slot.was_null = true;
-                slot.size = asz;
-                continue;
-            }
-        }
-
-        ze_result_t ares = zeKernelSetArgumentValue(kernel->ze_kernel, i, asz, aptr);
-        if (ares != ZE_RESULT_SUCCESS) {
-            A770_WARN("zeKernelSetArgumentValue(arg=%u, size=%zu) failed: 0x%x", i, asz, (unsigned)ares);
-            return ze_to_status(ares);
-        }
-    }
-
-    if (has_dynamic_smem_arg) {
-        if (!use_arg_cache || !kernel->dyn_smem_set || kernel->last_dyn_smem_bytes != shared_mem_bytes) {
-            ze_result_t sres = zeKernelSetArgumentValue(kernel->ze_kernel, num_args, shared_mem_bytes, nullptr);
-            if (sres != ZE_RESULT_SUCCESS) {
-                kernel->dyn_smem_set = false;
-                A770_WARN("zeKernelSetArgumentValue(dynamic_smem idx=%u, bytes=%u) failed: 0x%x",
-                          num_args, shared_mem_bytes, (unsigned)sres);
-                return ze_to_status(sres);
-            }
-            kernel->dyn_smem_set = true;
-            kernel->last_dyn_smem_bytes = shared_mem_bytes;
-        }
-    }
+    rc = set_kernel_launch_state_locked(kernel, dev, block_x, block_y, block_z, shared_mem_bytes,
+                                        arg_ptrs, arg_sizes, num_args, has_dynamic_smem_arg);
+    if (rc != CUDA_SUCCESS) return rc;
 
     ze_group_count_t gc = {grid_x, grid_y, grid_z};
     s->drain_sycl_before_ring();
     ze_result_t lres;
     {
         std::lock_guard<std::mutex> slk(s->ring_mu);
-        ze_command_list_handle_t cl = s->prepare_append_locked();
+        ze_command_list_handle_t cl;
+        lres = s->prepare_append_locked(cl);
+        if (lres != ZE_RESULT_SUCCESS) return ze_to_status(lres);
         lres = zeCommandListAppendLaunchKernel(cl, kernel->ze_kernel, &gc, nullptr, 0, nullptr);
         if (lres == ZE_RESULT_SUCCESS) {
             if (!s->in_order || force_launch_barrier_enabled()) {
@@ -3266,7 +3324,206 @@ A770_CORE_API int a770_kernel_launch(
             s->note_appended_locked();
         }
     }
+    if (lres != ZE_RESULT_SUCCESS) {
+        A770_WARN("a770_kernel_launch('%s') zeCommandListAppendLaunchKernel grid=(%u,%u,%u) num_args=%u l0=0x%x",
+                  kernel->name, grid_x, grid_y, grid_z, num_args, (unsigned)lres);
+    }
     return ze_to_status(lres);
+}
+
+/* Pre-recorded Level Zero graphs */
+static int append_graph_node(ze_command_list_handle_t cl, DeviceState* dev,
+                             const a770_l0_graph_node_desc_t& node, const uint32_t* pattern) {
+    switch (node.type) {
+        case A770_L0_GNODE_KERNEL: {
+            a770_kernel_t k = node.kernel;
+            ze_group_count_t gc = {node.grid_x, node.grid_y, node.grid_z};
+            std::lock_guard<std::mutex> kl(k->launch_mu);
+            int rc = set_kernel_launch_state_locked(k, dev, node.block_x, node.block_y, node.block_z,
+                                                     node.shared_mem_bytes, node.arg_ptrs, node.arg_sizes,
+                                                     node.num_args, node.has_dynamic_smem_arg);
+            if (rc != CUDA_SUCCESS) return rc;
+            ze_result_t res = zeCommandListAppendLaunchKernel(cl, k->ze_kernel, &gc, nullptr, 0, nullptr);
+            if (res != ZE_RESULT_SUCCESS) {
+                A770_WARN("a770_graph_exec_create('%s') zeCommandListAppendLaunchKernel num_args=%u l0=0x%x",
+                          k->name, node.num_args, (unsigned)res);
+            }
+            return ze_to_status(res);
+        }
+        case A770_L0_GNODE_MEMCPY:
+            return ze_to_status(zeCommandListAppendMemoryCopy(cl, node.dst, node.src, node.bytes,
+                                                               nullptr, 0, nullptr));
+        case A770_L0_GNODE_MEMSET:
+            return ze_to_status(zeCommandListAppendMemoryFill(cl, node.dst, pattern, node.memset_elem_size,
+                                                               node.memset_count * node.memset_elem_size,
+                                                               nullptr, 0, nullptr));
+        default:
+            return CUDA_ERROR_INVALID_VALUE;
+    }
+}
+
+A770_CORE_API int a770_graph_exec_create(int device_index, const a770_l0_graph_node_desc_t* nodes,
+                                        size_t count, a770_graph_exec_t* out_exec) {
+    if (!out_exec) return CUDA_ERROR_INVALID_VALUE;
+    *out_exec = nullptr;
+    if (!nodes || count == 0 || count > SIZE_MAX / sizeof(*nodes)) return CUDA_ERROR_INVALID_VALUE;
+    auto& rt = Runtime::instance();
+    int rc = rt.ensure_init();
+    if (rc != CUDA_SUCCESS) return rc;
+    DeviceState* dev = rt.get_device(device_index);
+    if (!dev) return CUDA_ERROR_INVALID_DEVICE;
+
+    auto is_device_ptr = [&rt](const void* ptr) {
+        a770_ptr_info_t info = {};
+        return rt.query_pointer_impl(ptr, &info) == CUDA_SUCCESS && info.kind == A770_MEM_DEVICE;
+    };
+    size_t kernel_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& node = nodes[i];
+        switch (node.type) {
+            case A770_L0_GNODE_KERNEL:
+                if (!node.kernel || !node.kernel->ze_kernel) return CUDA_ERROR_INVALID_HANDLE;
+                if (node.kernel->device_index != device_index) return CUDA_ERROR_INVALID_DEVICE;
+                if (!node.grid_x || !node.grid_y || !node.grid_z ||
+                    !node.block_x || !node.block_y || !node.block_z ||
+                    (node.num_args && (!node.arg_ptrs || !node.arg_sizes))) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+                ++kernel_count;
+                break;
+            case A770_L0_GNODE_MEMCPY:
+                if (!node.dst || !node.src || !node.bytes) return CUDA_ERROR_INVALID_VALUE;
+                if (!is_device_ptr(node.dst) || !is_device_ptr(node.src)) return CUDA_ERROR_NOT_SUPPORTED;
+                break;
+            case A770_L0_GNODE_MEMSET:
+                if (!node.dst || (node.memset_elem_size != 1 && node.memset_elem_size != 2 &&
+                    node.memset_elem_size != 4) || !node.memset_count ||
+                    node.memset_count > SIZE_MAX / node.memset_elem_size) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+                if (!is_device_ptr(node.dst)) return CUDA_ERROR_NOT_SUPPORTED;
+                break;
+            default:
+                return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+
+    // The normal teardown also handles partial recording and duplicate kernel nodes.
+    std::unique_ptr<a770_graph_exec_s, decltype(&a770_graph_exec_destroy)> g(nullptr, a770_graph_exec_destroy);
+    try {
+        g.reset(new a770_graph_exec_s());
+        g->device_index = device_index;
+        g->retained_kernels.reserve(kernel_count);
+        g->fill_patterns.resize(count);
+    } catch (const std::bad_alloc&) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& node = nodes[i];
+        if (node.type == A770_L0_GNODE_KERNEL) {
+            kernel_retain(node.kernel);
+            g->retained_kernels.push_back(node.kernel);
+        } else if (node.type == A770_L0_GNODE_MEMSET && node.memset_val) {
+            g->fill_patterns[i] = node.memset_val;
+        }
+    }
+
+    ze_event_pool_desc_t pdesc = {};
+    pdesc.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pdesc.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pdesc.count = a770_graph_exec_s::kSlots;
+    ze_result_t res = zeEventPoolCreate(dev->ze_ctx, &pdesc, 1, &dev->ze_device, &g->ev_pool);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+
+    ze_event_desc_t edesc = {};
+    edesc.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+    edesc.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+    edesc.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+    ze_command_list_desc_t ldesc = {};
+    ldesc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    ldesc.commandQueueGroupOrdinal = dev->compute_ordinal;
+    ldesc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+    for (int r = 0; r < a770_graph_exec_s::kSlots; ++r) {
+        edesc.index = r;
+        res = zeEventCreate(g->ev_pool, &edesc, &g->ev[r]);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        res = zeCommandListCreate(dev->ze_ctx, dev->ze_device, &ldesc, &g->cl[r]);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        for (size_t i = 0; i < count; ++i) {
+            rc = append_graph_node(g->cl[r], dev, nodes[i], &g->fill_patterns[i]);
+            if (rc != CUDA_SUCCESS) return rc;
+        }
+        res = zeCommandListAppendSignalEvent(g->cl[r], g->ev[r]);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        res = zeCommandListClose(g->cl[r]);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    }
+    *out_exec = g.release();
+    return CUDA_SUCCESS;
+}
+
+A770_CORE_API int a770_graph_exec_launch(a770_graph_exec_t exec, a770_stream_t stream) {
+    if (!exec) return CUDA_ERROR_INVALID_HANDLE;
+    auto& rt = Runtime::instance();
+    a770_stream_t s = resolve_stream(rt, stream, exec->device_index);
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+    if (s->device_index != exec->device_index) return CUDA_ERROR_INVALID_DEVICE;
+    if (!s->use_batch_ring || !s->in_order || !s->cmdq) return CUDA_ERROR_NOT_SUPPORTED;
+
+    std::lock_guard<std::mutex> glock(exec->mu);
+    int r = exec->next_slot;
+    ze_result_t res;
+    // The previous launch of this list may have used a different stream.
+    if (exec->ev_armed[r]) {
+        res = zeEventHostSynchronize(exec->ev[r], UINT64_MAX);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        res = zeEventHostReset(exec->ev[r]);
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+        exec->ev_armed[r] = false;
+    }
+
+    s->drain_sycl_before_ring();
+    std::lock_guard<std::mutex> lk(s->ring_mu);
+    if (s->pending_cmds > 0) {
+        res = s->flush_ring_locked();
+        if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    }
+
+    // Borrow only the ring fence for stream synchronization. Graph lists stay closed.
+    int r2 = s->cur_slot;
+    res = s->reclaim_ring_slot_locked(r2);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeFenceReset(s->ring_fence[r2]);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+    res = zeCommandQueueExecuteCommandLists(s->cmdq, 1, &exec->cl[r], s->ring_fence[r2]);
+    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
+
+    s->ring_in_flight[r2] = true;
+    ++s->in_flight_count;
+    s->update_active_flag_locked();
+    s->cur_slot = (r2 + 1) % a770_stream_s::kRingSlots;
+    exec->ev_armed[r] = true;
+    exec->next_slot = (r + 1) % a770_graph_exec_s::kSlots;
+    return CUDA_SUCCESS;
+}
+
+A770_CORE_API int a770_graph_exec_destroy(a770_graph_exec_t exec) {
+    if (!exec) return CUDA_SUCCESS;
+    std::unique_lock<std::mutex> ul(exec->mu);
+    for (int r = 0; r < a770_graph_exec_s::kSlots; ++r) {
+        if (exec->ev_armed[r]) zeEventHostSynchronize(exec->ev[r], UINT64_MAX);
+    }
+    for (auto cl : exec->cl) {
+        if (cl) zeCommandListDestroy(cl);
+    }
+    for (auto ev : exec->ev) {
+        if (ev) zeEventDestroy(ev);
+    }
+    if (exec->ev_pool) zeEventPoolDestroy(exec->ev_pool);
+    for (auto kernel : exec->retained_kernels) kernel_release(kernel);
+    ul.unlock();
+    delete exec;
+    return CUDA_SUCCESS;
 }
 
 A770_CORE_API void a770_register_stream_alias(void* external_handle, a770_stream_t core_stream) {

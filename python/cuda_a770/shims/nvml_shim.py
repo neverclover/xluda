@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+from ..hook import _default_compute_cap, _parse_compute_cap_env
+
 # ---------------------------------------------------------------------------
 # NVML constants
 # ---------------------------------------------------------------------------
@@ -56,6 +58,10 @@ NVML_COMPUTEMODE_DEFAULT = 0
 NVML_FEATURE_DISABLED = 0
 NVML_FEATURE_ENABLED = 1
 NVML_BRAND_GEFORCE = 2
+NVML_DEVICE_ARCH_PASCAL = 4
+NVML_DEVICE_ARCH_TURING = 6
+NVML_DEVICE_ARCH_AMPERE = 7
+NVML_DEVICE_ARCH_UNKNOWN = 0xFFFFFFFF
 NVML_PCIE_UTIL_TX_BYTES = 0
 NVML_PCIE_UTIL_RX_BYTES = 1
 
@@ -200,11 +206,11 @@ _initialized = False
 _fallback_mode = False
 _load_error: Optional[str] = None
 _SPOOF_NAME: Optional[str] = None
-_COMPUTE_CAP: Tuple[int, int] = (8, 6)
+_COMPUTE_CAP: Optional[Tuple[int, int]] = None
 _BACKEND_MODE = "uninitialized"
 
 
-def configure(spoof_name: Optional[str] = None, compute_capability: Tuple[int, int] = (8, 6)) -> None:
+def configure(spoof_name: Optional[str] = None, compute_capability: Optional[Tuple[int, int]] = None) -> None:
     global _SPOOF_NAME, _COMPUTE_CAP
     _SPOOF_NAME = spoof_name
     _COMPUTE_CAP = compute_capability
@@ -230,24 +236,6 @@ def _candidate_dll_paths() -> List[Path]:
 
 
 _loaded_dll_dirs: set[str] = set()
-
-
-def _parse_compute_cap_env() -> Optional[Tuple[int, int]]:
-    raw = os.environ.get("CUDA_A770_COMPUTE_CAP", "").strip()
-    if not raw:
-        return None
-    if "." in raw:
-        parts = raw.split(".", 1)
-    elif "," in raw:
-        parts = raw.split(",", 1)
-    elif len(raw) == 2 and raw.isdigit():
-        parts = [raw[0], raw[1]]
-    else:
-        return None
-    try:
-        return (int(parts[0]), int(parts[1]))
-    except ValueError:
-        return None
 
 
 def _try_load_nvml_dll() -> Optional[ctypes.CDLL]:
@@ -663,7 +651,11 @@ def nvmlDeviceGetPciInfo(handle: Any) -> c_nvmlPciInfo_t:
 
 def nvmlDeviceGetCudaComputeCapability(handle: Any) -> Tuple[int, int]:
     _ensure_init()
+    if _COMPUTE_CAP is not None:
+        return _COMPUTE_CAP
     env_cap = _parse_compute_cap_env()
+    if env_cap is not None:
+        return env_cap
     if not _fallback_mode and _has_func("nvmlDeviceGetCudaComputeCapability"):
         maj = ctypes.c_int(0)
         minor = ctypes.c_int(0)
@@ -671,7 +663,7 @@ def nvmlDeviceGetCudaComputeCapability(handle: Any) -> Tuple[int, int]:
             _nvml_lib.nvmlDeviceGetCudaComputeCapability(handle, ctypes.byref(maj), ctypes.byref(minor))
         )
         return (int(maj.value), int(minor.value))
-    return env_cap if env_cap is not None else _COMPUTE_CAP
+    return _default_compute_cap()
 
 
 def nvmlDeviceGetComputeMode(handle: Any) -> int:
@@ -732,8 +724,14 @@ def nvmlDeviceGetBrand(handle: Any) -> int:
 
 
 def nvmlDeviceGetArchitecture(handle: Any) -> int:
-    _ensure_init()
-    return 7  # Ampere-class compat marker
+    major, minor = nvmlDeviceGetCudaComputeCapability(handle)
+    if (major, minor) == (6, 1):
+        return NVML_DEVICE_ARCH_PASCAL
+    if (major, minor) == (7, 5):
+        return NVML_DEVICE_ARCH_TURING
+    if major == 8 and minor in (0, 6, 7):
+        return NVML_DEVICE_ARCH_AMPERE
+    return NVML_DEVICE_ARCH_UNKNOWN
 
 
 def nvmlDeviceGetMinorNumber(handle: Any) -> int:

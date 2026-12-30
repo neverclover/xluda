@@ -21,16 +21,20 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+
+from compat_suite.paths import DEFAULT_TESTBED, DEFAULT_BIN_DIR, DEFAULT_BUILD_ROOT, DEFAULT_OBJ_DIR
+
 PROD_DIR = Path(__file__).resolve().parent
-DEFAULT_TESTBED = Path(os.environ.get("CUDA_A770_TESTBED", str(REPO_ROOT / ".testbed")))
-DEFAULT_BIN_DIR = DEFAULT_TESTBED / "build" / "bin" / "Release"
-DEFAULT_STAGE_DIR = DEFAULT_TESTBED / "build" / "prod_apps"
+DEFAULT_STAGE_DIR = DEFAULT_BUILD_ROOT / "prod_apps"
 DEFAULT_RESULTS_DIR = DEFAULT_TESTBED / "results"
 DEFAULT_JSON_OUT = DEFAULT_RESULTS_DIR / "production_scorecard.json"
 DEFAULT_MD_OUT = DEFAULT_RESULTS_DIR / "production_scorecard.md"
 DEFAULT_CLI_DIR = (
     Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "cuda-a770" / "cli"
 )
+AppPaths = Tuple[Optional[str], Optional[str], Optional[str]]
 
 
 @dataclass(frozen=True)
@@ -268,6 +272,7 @@ def _run_scenario(
     stage_dir: Path,
     results_dir: Path,
     timeout_scale: float,
+    apps: Optional[AppPaths] = None,
 ) -> ScenarioResult:
     json_path = results_dir / spec.json_rel
     json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -280,11 +285,25 @@ def _run_scenario(
 
     cmd = _build_scenario_cmd(spec, json_path, bin_dir, stage_dir, timeout_scale)
     env = os.environ.copy()
+    env["CUDA_A770_TESTBED"] = str(DEFAULT_TESTBED)
     env["CUDA_A770_BIN_DIR"] = str(bin_dir)
     env["CUDA_A770_AUTO_ENABLE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
+
+    model, llama, blender = apps if apps else (None, None, None)
+    if spec.extra_args_kind == "native" and DEFAULT_OBJ_DIR.is_dir():
+        cmd += ["--lib-dir", str(DEFAULT_OBJ_DIR)]
+    if spec.extra_args_kind in ("llama", "conc"):
+        if model:
+            m = str(Path(model).resolve())
+            cmd += ["--model", m]
+            env["CUDA_A770_GGUF_MODEL"] = m
+        if llama:
+            cmd += ["--llamacpp-dir", str(Path(llama).resolve())]
+    if blender and spec.extra_args_kind == "blender":
+        cmd += ["--blender-exe", str(Path(blender).resolve())]
 
     t0 = time.perf_counter()
     timeout_s = max(30.0, spec.timeout_s * timeout_scale)
@@ -523,7 +542,7 @@ def _print_summary_table(card: Dict[str, Any]) -> None:
     print("=" * 100)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None, *, apps: Optional[AppPaths] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Orchestrate all 7 cuda-a770 real-world production scenarios (100.0 pt rubric)."
     )
@@ -585,6 +604,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stage_dir=stage_dir,
             results_dir=results_dir,
             timeout_scale=max(0.1, float(args.timeout_scale)),
+            apps=apps,
         )
         results.append(sr)
         print(

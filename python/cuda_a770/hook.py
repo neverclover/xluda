@@ -16,6 +16,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import types
@@ -23,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 _VERSION_SPOOF = "12.4"
-_ARCH_LIST = ["sm_86", "sm_89", "sm_90"]
+_DEFAULT_COMPUTE_CAP = (8, 6)
 _SHIM_DIST_VERSIONS: Dict[str, str] = {
     "bitsandbytes": "0.48.2",
     "flash-attn": "2.7.4.post1",
@@ -55,7 +56,8 @@ class _HookState:
     safetensors_root_patched: bool = False
     metadata_patched: bool = False
     spoof_name: Optional[str] = None
-    compute_capability: Tuple[int, int] = (8, 6)
+    compute_capability: Tuple[int, int] = _DEFAULT_COMPUTE_CAP
+    compute_capability_explicit: bool = False
     verbose: bool = False
     force_sdpa: bool = True
     spoof_version: bool = True
@@ -77,21 +79,49 @@ def _log(msg: str) -> None:
 
 
 def _parse_compute_cap_env() -> Optional[Tuple[int, int]]:
-    raw = os.environ.get("CUDA_A770_COMPUTE_CAP", "").strip()
-    if not raw:
+    raw = os.environ.get("CUDA_A770_COMPUTE_CAP", "")
+    if len(raw) >= 256:  # compute_cap.h reads the environment into a 256-byte buffer.
         return None
-    if "." in raw:
-        parts = raw.split(".", 1)
-    elif "," in raw:
-        parts = raw.split(",", 1)
-    elif len(raw) == 2 and raw.isdigit():
-        parts = [raw[0], raw[1]]
-    else:
+    raw = raw.strip(" \t\n\r\v\f")
+    if raw[:3].lower() == "sm_":
+        raw = raw[3:]
+
+    parts = re.fullmatch(r"([0-9]{1,2})[.,]([0-9])", raw)
+    if parts is not None:
+        major, minor = map(int, parts.groups())
+        return (major, minor) if major else None
+
+    if re.fullmatch(r"[0-9]{1,3}", raw) is None:
         return None
-    try:
-        return (int(parts[0]), int(parts[1]))
-    except ValueError:
+    sm = int(raw)
+    if sm == 0:
         return None
+    return (sm, 0) if sm < 10 else divmod(sm, 10)
+
+
+def _default_compute_cap() -> Tuple[int, int]:
+    profile = os.environ.get("CUDA_A770_CC_PROFILE", "").lower()
+    if profile == "unified" or os.environ.get("CUDA_A770_DISABLE_PROCESS_CC_PROFILE") == "1":
+        return _DEFAULT_COMPUTE_CAP
+
+    executable = sys.executable
+    if sys.platform == "win32":
+        import ctypes
+
+        path = ctypes.create_unicode_buffer(260)
+        get_module_filename = ctypes.WinDLL("kernel32").GetModuleFileNameW
+        get_module_filename.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        get_module_filename.restype = ctypes.c_uint32
+        if not get_module_filename(None, path, len(path) - 1):
+            return _DEFAULT_COMPUTE_CAP
+        executable = path.value
+
+    name = executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.startswith("blender"):
+        return (8, 7)
+    if name.startswith(("llama-", "ggml-")):
+        return (6, 1)
+    return _DEFAULT_COMPUTE_CAP
 
 
 def _effective_spoof_name() -> Optional[str]:
@@ -99,7 +129,7 @@ def _effective_spoof_name() -> Optional[str]:
 
 
 def _effective_compute_cap() -> Tuple[int, int]:
-    return _STATE.compute_capability if _STATE.compute_capability is not None else (8, 6)
+    return _STATE.compute_capability
 
 
 def _save_and_set(obj: Any, attr: str, value: Any) -> bool:
@@ -399,12 +429,8 @@ def _patch_torch(torch_mod: types.ModuleType) -> None:
         return _FakeCudaDeviceProperties(props, _effective_spoof_name(), _effective_compute_cap())
 
     def _get_arch_list() -> List[str]:
-        maj, minor = _effective_compute_cap()
-        tag = f"sm_{maj}{minor}"
-        arch = list(_ARCH_LIST)
-        if tag not in arch:
-            arch.insert(0, tag)
-        return arch
+        major, minor = _effective_compute_cap()
+        return [f"sm_{major}{minor}"]
 
     def _is_bf16_supported(including_emulation: bool = True) -> bool:
         del including_emulation
@@ -1937,7 +1963,10 @@ def _build_bnb_modules() -> Dict[str, types.ModuleType]:
 def _build_nvml_module() -> types.ModuleType:
     from .shims import nvml_shim
 
-    nvml_shim.configure(spoof_name=_STATE.spoof_name, compute_capability=_STATE.compute_capability)
+    nvml_shim.configure(
+        spoof_name=_STATE.spoof_name,
+        compute_capability=_STATE.compute_capability if _STATE.compute_capability_explicit else None,
+    )
     mod = types.ModuleType("pynvml")
     for name in dir(nvml_shim):
         if name.startswith("__") and name != "__version__":
@@ -2193,8 +2222,9 @@ def enable(
         env_v = os.environ.get("CUDA_A770_SPOOF_VERSION")
         spoof_version = True if env_v is None else (env_v != "0")
 
+    _STATE.compute_capability_explicit = compute_capability is not None
     if compute_capability is None:
-        compute_capability = _parse_compute_cap_env() or (8, 6)
+        compute_capability = _parse_compute_cap_env() or _default_compute_cap()
 
     _STATE.spoof_name = spoof_name
     _STATE.compute_capability = tuple(compute_capability)  # type: ignore[assignment]
@@ -2209,7 +2239,7 @@ def enable(
 
             nvml_shim.configure(
                 spoof_name=_effective_spoof_name(),
-                compute_capability=_effective_compute_cap(),
+                compute_capability=_STATE.compute_capability if _STATE.compute_capability_explicit else None,
             )
         if "torch" in sys.modules and not _STATE.torch_patched:
             _patch_torch(sys.modules["torch"])
@@ -2324,11 +2354,12 @@ def disable() -> None:
     _STATE.metadata_patched = False
     _STATE.is_cuda_patched = False
     _STATE.spoof_name = None
-    _STATE.compute_capability = (8, 6)
+    _STATE.compute_capability = _DEFAULT_COMPUTE_CAP
+    _STATE.compute_capability_explicit = False
     try:
         from .shims import nvml_shim
 
-        nvml_shim.configure(spoof_name=None, compute_capability=(8, 6))
+        nvml_shim.configure()
     except Exception:
         pass
     _log("Layer B hook disabled and original state restored.")

@@ -1,4 +1,5 @@
 #include "cuda_a770/cuda_types.h"
+#include "cuda_a770/compute_cap.h"
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
 
@@ -81,7 +82,6 @@ CUresult cuDeviceGetUuid_v2(CUuuid* uuid, CUdevice dev);
 CUresult cuDeviceGetLuid(char* luid, unsigned int* deviceNodeMask, CUdevice dev);
 CUresult cuDeviceTotalMem_v2(size_t* bytes, CUdevice dev);
 CUresult cuDeviceGetAttribute(int* pi, int attrib, CUdevice dev);
-CUresult cuDeviceComputeCapability(int* major, int* minor, CUdevice dev);
 CUresult cuDeviceGetPCIBusId(char* pciBusId, int len, CUdevice dev);
 CUresult cuDeviceGetByPCIBusId(CUdevice* dev, const char* pciBusId);
 CUresult cuDeviceCanAccessPeer(int* canAccessPeer, CUdevice dev, CUdevice peerDev);
@@ -230,108 +230,6 @@ inline cudaError_t ensure_rt_init() {
         }
     }
     return cudaSuccess;
-}
-
-/* Shared Zero-Config Compute Capability Spec:
- * a) If CUDA_A770_COMPUTE_CAP env var is set (major.minor), honor (major, minor).
- * b) Else inspect current process exe basename via GetModuleFileNameW(nullptr, ...):
- *    - starts with "blender" -> (8, 7)
- *    - starts with "llama-" or "ggml-" -> (6, 1)
- *    - otherwise -> (8, 6)
- */
-bool parse_explicit_compute_cap_env(int* out_major, int* out_minor) {
-    char buf[64]{};
-    DWORD n = GetEnvironmentVariableA("CUDA_A770_COMPUTE_CAP", buf, sizeof(buf));
-    const char* env = (n > 0 && n < sizeof(buf)) ? buf : std::getenv("CUDA_A770_COMPUTE_CAP");
-    if (!env || env[0] == '\0') return false;
-
-    std::string s(env);
-    size_t dot = s.find('.');
-    if (dot != std::string::npos) {
-        int ma = std::atoi(s.substr(0, dot).c_str());
-        int mi = std::atoi(s.substr(dot + 1).c_str());
-        if (ma > 0 && mi >= 0 && mi < 100) {
-            if (out_major) *out_major = ma;
-            if (out_minor) *out_minor = mi;
-            return true;
-        }
-    } else {
-        int val = std::atoi(s.c_str());
-        if (val >= 10) {
-            if (out_major) *out_major = val / 10;
-            if (out_minor) *out_minor = val % 10;
-            return true;
-        } else if (val > 0) {
-            if (out_major) *out_major = val;
-            if (out_minor) *out_minor = 0;
-            return true;
-        }
-    }
-    return false;
-}
-
-void get_exe_zero_config_compute_cap(int* out_major, int* out_minor) {
-    static int s_maj = 0;
-    static int s_min = 0;
-    static std::once_flag s_once;
-    std::call_once(s_once, []() {
-        std::wstring full(MAX_PATH, L'\0');
-        DWORD len = GetModuleFileNameW(nullptr, full.data(), static_cast<DWORD>(full.size()));
-        if (len >= full.size()) {
-            full.resize(4096, L'\0');
-            len = GetModuleFileNameW(nullptr, full.data(), static_cast<DWORD>(full.size()));
-        }
-        std::wstring base;
-        if (len > 0 && len < full.size()) {
-            full.resize(len);
-            size_t slash = full.find_last_of(L"\\/");
-            base = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
-            for (wchar_t& ch : base) {
-                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-            }
-        }
-        if (base.rfind(L"blender", 0) == 0) {
-            s_maj = 8;
-            s_min = 7;
-        } else if (base.rfind(L"llama-", 0) == 0 || base.rfind(L"ggml-", 0) == 0) {
-            s_maj = 6;
-            s_min = 1;
-        } else {
-            s_maj = 8;
-            s_min = 6;
-        }
-    });
-    if (out_major) *out_major = s_maj;
-    if (out_minor) *out_minor = s_min;
-}
-
-void get_zero_config_compute_cap_fallback(int* out_major, int* out_minor) {
-    if (parse_explicit_compute_cap_env(out_major, out_minor)) return;
-    get_exe_zero_config_compute_cap(out_major, out_minor);
-}
-
-CUresult query_compute_capability_via_driver(int device, int* out_major, int* out_minor) {
-    int drv_maj = 0, drv_min = 0;
-    CUresult r = cuDeviceComputeCapability(&drv_maj, &drv_min, device);
-    if (r != CUDA_SUCCESS) return r;
-
-    int env_maj = 0, env_min = 0;
-    if (parse_explicit_compute_cap_env(&env_maj, &env_min)) {
-        if (out_major) *out_major = env_maj;
-        if (out_minor) *out_minor = env_min;
-        return CUDA_SUCCESS;
-    }
-
-    int exe_maj = 0, exe_min = 0;
-    get_exe_zero_config_compute_cap(&exe_maj, &exe_min);
-    if (drv_maj <= 0 || (drv_maj == 8 && drv_min == 6 && (exe_maj != 8 || exe_min != 6))) {
-        if (out_major) *out_major = exe_maj;
-        if (out_minor) *out_minor = exe_min;
-    } else {
-        if (out_major) *out_major = drv_maj;
-        if (out_minor) *out_minor = drv_min;
-    }
-    return CUDA_SUCCESS;
 }
 
 /* Thread-local <<<grid, block, shared, stream>>> call configuration stack */
@@ -509,11 +407,11 @@ const char* cudaGetErrorName(cudaError_t error) {
 
 cudaError_t cudaDriverGetVersion(int* driverVersion) {
     if (!driverVersion) return set_err(cudaErrorInvalidValue);
-    int v = 12090;
+    int v = CUDA_A770_DRIVER_VERSION;
     if (cuDriverGetVersion(&v) == CUDA_SUCCESS && v > 0) {
         *driverVersion = v;
     } else {
-        *driverVersion = 12090;
+        *driverVersion = CUDA_A770_DRIVER_VERSION;
     }
     return cudaSuccess;
 }
@@ -608,12 +506,9 @@ cudaError_t cudaGetDeviceProperties_v2(cudaDeviceProp_a770* prop, int device) {
     prop->maxGridSize[2] = 65535;
     prop->clockRate = static_cast<int>((info.core_clock_mhz ? info.core_clock_mhz : 2100) * 1000u);
     prop->totalConstMem = 65536;
-    int cc_maj = 0, cc_min = 0;
-    if (query_compute_capability_via_driver(device, &cc_maj, &cc_min) != CUDA_SUCCESS || cc_maj <= 0) {
-        get_zero_config_compute_cap_fallback(&cc_maj, &cc_min);
-    }
-    prop->major = cc_maj;
-    prop->minor = cc_min;
+    const auto cc = a770::effective_compute_cap();
+    prop->major = cc.first;
+    prop->minor = cc.second;
     prop->textureAlignment = 512;
     prop->texturePitchAlignment = 32;
     prop->deviceOverlap = 1;
@@ -696,15 +591,6 @@ cudaError_t cudaDeviceGetAttribute(int* value, int attr, int device) {
     if (!value) return set_err(cudaErrorInvalidValue);
     cudaError_t e = ensure_rt_init();
     if (e != cudaSuccess) return e;
-    if (attr == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ||
-        attr == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR) {
-        int cc_maj = 0, cc_min = 0;
-        CUresult r = query_compute_capability_via_driver(device, &cc_maj, &cc_min);
-        if (r != CUDA_SUCCESS) return map_cu(r);
-        if (cc_maj <= 0) get_zero_config_compute_cap_fallback(&cc_maj, &cc_min);
-        *value = (attr == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR) ? cc_maj : cc_min;
-        return cudaSuccess;
-    }
     return map_cu(cuDeviceGetAttribute(value, attr, device));
 }
 

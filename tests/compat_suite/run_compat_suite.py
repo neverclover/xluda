@@ -73,12 +73,13 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--json", dest="json_out", default=None, help="Output JSON scorecard path")
     parser.add_argument("--md", dest="md_out", default=None, help="Output Markdown scorecard path")
     parser.add_argument("--bin-dir", default=str(DEFAULT_BIN_DIR), help="Directory containing cuda-a770 DLLs and test_*.exe")
+    parser.add_argument("--stage-dir", default=None, help="Native C++ app directory for --production (defaults to prod_apps under the build root)")
     parser.add_argument("--install-root", default=str(DEFAULT_INSTALL_ROOT), help="Terminal install root (default %%LOCALAPPDATA%%\\cuda-a770)")
-    parser.add_argument("--llamacpp-dir", default=str(DEFAULT_LLAMACPP_DIR), help="Unmodified CUDA llama.cpp directory")
-    parser.add_argument("--model", default=str(DEFAULT_MODEL_PATH), help="GGUF model path for llama.cpp checks")
-    parser.add_argument("--blender-exe", default=str(DEFAULT_BLENDER_EXE), help="Blender executable path")
+    parser.add_argument("--llamacpp-dir", default=None, help="Unmodified CUDA llama.cpp directory (uses the suite default if omitted)")
+    parser.add_argument("--model", default=None, help="GGUF model path for llama.cpp (uses the suite default if omitted)")
+    parser.add_argument("--blender-exe", default=None, help="Blender executable path (uses the suite default if omitted)")
     parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="Isolated PTX cache dir for suite runs")
-    parser.add_argument("--compute-cap", default=os.environ.get("CUDA_A770_COMPUTE_CAP", "8.7"), help="CUDA_A770_COMPUTE_CAP for Blender probe")
+    parser.add_argument("--compute-cap", default=None, help="Blender probe compute capability (defaults to CUDA_A770_COMPUTE_CAP or 8.7)")
     parser.add_argument("--timeout-scale", type=float, default=1.0, help="Multiplier for subprocess timeouts")
     args = parser.parse_args(argv)
 
@@ -86,6 +87,8 @@ def main(argv: List[str] | None = None) -> int:
         from production_suite.run_production_suite import main as prod_main
 
         prod_argv: List[str] = ["--bin-dir", str(args.bin_dir), "--timeout-scale", str(args.timeout_scale)]
+        if args.stage_dir:
+            prod_argv.extend(["--stage-dir", str(args.stage_dir)])
         if args.only:
             prod_argv.extend(["--only", args.only])
         if args.skip_heavy:
@@ -94,7 +97,7 @@ def main(argv: List[str] | None = None) -> int:
             prod_argv.extend(["--json", str(args.json_out)])
         if args.md_out:
             prod_argv.extend(["--md", str(args.md_out)])
-        return prod_main(prod_argv)
+        return prod_main(prod_argv, apps=(args.model, args.llamacpp_dir, args.blender_exe))
 
     if args.frontier:
         from frontier_suite.run_frontier_suite import main as frontier_main
@@ -142,15 +145,15 @@ def main(argv: List[str] | None = None) -> int:
         install_root=install_root,
         cli_dir=install_root / "cli",
         profile_ps1=install_root / "profile.ps1",
-        llamacpp_dir=Path(args.llamacpp_dir),
-        model_path=Path(args.model),
-        blender_exe=Path(args.blender_exe),
+        llamacpp_dir=Path(args.llamacpp_dir) if args.llamacpp_dir else DEFAULT_LLAMACPP_DIR,
+        model_path=Path(args.model) if args.model else DEFAULT_MODEL_PATH,
+        blender_exe=Path(args.blender_exe) if args.blender_exe else DEFAULT_BLENDER_EXE,
         blender_probe=DEFAULT_BLENDER_PROBE,
         pytorch_daily_dir=DEFAULT_PYTORCH_DAILY_DIR,
         venv_python=DEFAULT_VENV_PYTHON,
         oneapi_root=DEFAULT_ONEAPI_ROOT,
         cache_dir=Path(args.cache_dir),
-        compute_cap=args.compute_cap,
+        compute_cap=args.compute_cap or os.environ.get("CUDA_A770_COMPUTE_CAP", "8.7"),
         mode=mode,
         selected_categories=selected,
         timeout_scale=max(0.1, float(args.timeout_scale)),

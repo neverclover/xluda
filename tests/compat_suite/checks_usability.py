@@ -6,6 +6,7 @@ import json
 import os
 import re
 import statistics
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -352,8 +353,8 @@ print(json.dumps({
     "had_triton_before": had_triton,
 }))
 """
-    env_dis = build_python_env(ctx, {"CUDA_A770_AUTO_ENABLE": "0"})
-    r_dis = run_subprocess([py_exe, "-X", "utf8", "-c", disable_script], env=env_dis, timeout=60.0)
+    env_dis = build_python_env(ctx, {"CUDA_A770_AUTO_ENABLE": "0", "CUDA_A770_DISABLE": "1"})
+    r_dis = run_subprocess([py_exe, "-B", "-X", "utf8", "-c", disable_script], env=env_dis, timeout=60.0)
     dis_info: Dict[str, Any] = {}
     if r_dis["rc"] == 0 and r_dis["stdout"].strip():
         try:
@@ -627,104 +628,149 @@ def check_performance_parity(ctx: SuiteContext) -> CategoryResult:
     return cat
 
 
-def _check_ps_ast(ps1_path: Path) -> CheckResult:
-    name = f"ps_ast_{ps1_path.stem}"
-    if not ps1_path.is_file():
-        return CheckResult(name, 3.0, 0.0, "FAIL", f"missing {ps1_path}")
-    ps_cmd = (
-        f"$errors = $null; $tokens = $null; "
-        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps1_path}', [ref]$tokens, [ref]$errors); "
-        f"@{{ error_count = $errors.Count; first_error = if ($errors.Count -gt 0) {{ $errors[0].Message }} else {{ '' }} }} | ConvertTo-Json -Compress"
+def _check_protected_dirs(ctx: SuiteContext) -> CheckResult:
+    name = "protected_dirs_intact"
+    protected = [p for p in (DEFAULT_COMFY_DIR, DEFAULT_AILA_DIR) if p is not None]
+    protected.extend(
+        Path(p.strip()) for p in os.environ.get("CUDA_A770_PROTECTED_DIRS", "").split(os.pathsep) if p.strip()
     )
-    r = run_subprocess(["powershell.exe", "-NoProfile", "-Command", ps_cmd], timeout=15.0)
-    info: Dict[str, Any] = {}
-    if r["rc"] == 0 and r["stdout"].strip():
-        try:
-            info = json.loads(r["stdout"].strip().splitlines()[-1])
-        except Exception:
-            pass
-    ok = r["rc"] == 0 and info.get("error_count") == 0
+    if protected:
+        invalid = []
+        for path in protected:
+            try:
+                with os.scandir(path) as entries:
+                    if next(entries, None) is None:
+                        invalid.append(str(path))
+            except OSError:
+                invalid.append(str(path))
+        return CheckResult(
+            name, 3.0, 0.0 if invalid else 3.0, "FAIL" if invalid else "PASS",
+            f"checked={len(protected)} missing_unreadable_or_empty={invalid}",
+            {"protected_count": len(protected), "invalid": invalid},
+        )
+
+    # Disable both the venv .pth bootstrap and module auto-enable before taking the snapshot.
+    probe_code = """
+import torch, cuda_a770
+
+if cuda_a770.is_enabled():
+    cuda_a770.disable()
+orig_avail = torch.cuda.is_available
+orig_zeros = torch.zeros
+try:
+    cuda_a770.enable()
+    assert torch.cuda.is_available()
+    assert torch.zeros(4, device="cuda").device.type == "xpu"
+    assert torch.cuda.is_available is not orig_avail
+finally:
+    cuda_a770.disable()
+assert torch.cuda.is_available is orig_avail and torch.zeros is orig_zeros and not cuda_a770.is_enabled()
+print("XLUDA_ROLLBACK_OK")
+"""
+    py_exe = str(ctx.venv_python) if ctx.venv_python.is_file() else sys.executable
+    env = build_python_env(ctx, {"CUDA_A770_AUTO_ENABLE": "0", "CUDA_A770_DISABLE": "1"})
+    env.pop("PYTHONOPTIMIZE", None)  # Keep the probe's assertions active.
+    r = run_subprocess([py_exe, "-B", "-X", "utf8", "-c", probe_code], env=env, timeout=60.0 * ctx.timeout_scale)
+    ok = r["rc"] == 0 and "XLUDA_ROLLBACK_OK" in r["stdout"]
+    detail = f"Layer B enable/disable rollback rc={r['rc']}"
+    if not ok:
+        detail += f" error={r['error'] or r['stderr'].strip()[-180:] or 'missing rollback marker'}"
     return CheckResult(
-        name,
-        3.0,
-        3.0 if ok else 0.0,
-        "PASS" if ok else "FAIL",
-        f"parse_errors={info.get('error_count')} {info.get('first_error', '')}".strip(),
-        info,
-        r["duration_s"],
+        name, 3.0, 3.0 if ok else 0.0, "PASS" if ok else "FAIL", detail,
+        {"protected_count": 0, "rc": r["rc"]}, r["duration_s"],
+    )
+
+
+def _check_deploy_rollback_artifacts(ctx: SuiteContext) -> CheckResult:
+    name = "deploy_rollback_artifacts_valid"
+    uninstall = ctx.install_root / "uninstall.ps1"
+    source = REPO_ROOT / "scripts" / "uninstall-terminal.ps1"
+    try:
+        if not ctx.profile_ps1.is_file():
+            return CheckResult(name, 3.0, 0.0, "FAIL", f"missing {ctx.profile_ps1}")
+        if uninstall.read_text(encoding="utf-8-sig") != source.read_text(encoding="utf-8-sig"):
+            return CheckResult(name, 3.0, 0.0, "FAIL", f"{uninstall} differs from {source}")
+    except (OSError, UnicodeError) as exc:
+        return CheckResult(name, 3.0, 0.0, "FAIL", str(exc))
+
+    ps_cmd = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:XLUDA_CHECK_PROFILE, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw $errors[0].Message }
+$names = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+}, $true) | ForEach-Object { $_.Name -replace '^global:', '' }
+foreach ($name in 'cuda-a770-on', 'cuda-a770-off', 'cuda-a770-status') {
+    if ($names -notcontains $name) { throw "Missing function $name" }
+}
+[void][System.Management.Automation.Language.Parser]::ParseFile($env:XLUDA_CHECK_UNINSTALL, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw $errors[0].Message }
+"""
+    env = os.environ.copy()
+    env["XLUDA_CHECK_PROFILE"] = str(ctx.profile_ps1.absolute())
+    env["XLUDA_CHECK_UNINSTALL"] = str(uninstall.absolute())
+    r = run_subprocess(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd], env=env, timeout=15.0)
+    ok = r["rc"] == 0
+    detail = "Profile functions and matching uninstall script parsed successfully" if ok else (
+        r["error"] or r["stderr"].strip()[:180] or f"PowerShell rc={r['rc']}"
+    )
+    return CheckResult(
+        name, 3.0, 3.0 if ok else 0.0, "PASS" if ok else "FAIL", detail, {"rc": r["rc"]}, r["duration_s"],
     )
 
 
 def check_isolation_reversibility(ctx: SuiteContext) -> CategoryResult:
     cat = CategoryResult("isolation_reversibility", "usability", "Isolation & Reversibility", 15.0)
+    bin_dir = ctx.install_root / "bin"
+    cli_dir = ctx.install_root / "cli"
 
-    # 1. Protected ComfyUI directory intact (3 pts, read-only; skipped/PASS if unconfigured)
-    if DEFAULT_COMFY_DIR and DEFAULT_COMFY_DIR.is_dir():
-        comfy_entries = list(DEFAULT_COMFY_DIR.iterdir())
-        comfy_ok = len(comfy_entries) >= 3
-        comfy_detail = f"exists=True entries={len(comfy_entries)}"
-    else:
-        comfy_entries = []
-        comfy_ok = True
-        comfy_detail = "unconfigured (set CUDA_A770_COMFY_DIR to verify)"
+    # 1. The driver shim belongs only in the installed bin directory.
+    windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    try:
+        sys32_absent = not (windows / "System32" / "nvcuda.dll").exists()
+        wow64_absent = not (windows / "SysWOW64" / "nvcuda.dll").exists()
+        installed = (bin_dir / "nvcuda.dll").is_file()
+        ok = sys32_absent and wow64_absent and installed
+        detail = f"system32_absent={sys32_absent} syswow64_absent={wow64_absent} installed={installed}"
+    except OSError as exc:
+        ok, detail = False, str(exc)
+    cat.checks.append(CheckResult("system32_isolation", 3.0, 3.0 if ok else 0.0, "PASS" if ok else "FAIL", detail))
+
+    # 2. Check the persistent user PATH independently of this shell.
+    def normalize(entry: str) -> str:
+        return os.path.normcase(os.path.normpath(os.path.expandvars(entry.strip().strip('"'))))
+
+    entries = {normalize(e) for e in get_user_path_from_registry().split(";") if e.strip()}
+    has_bin = normalize(str(bin_dir)) in entries
+    has_cli = normalize(str(cli_dir)) in entries
+    try:
+        path_ok = not has_bin and (has_cli or not cli_dir.is_dir())
+        detail = f"has_cli={has_cli} has_bin={has_bin}"
+    except OSError as exc:
+        path_ok, detail = False, str(exc)
     cat.checks.append(
         CheckResult(
-            "protected_comfyui_intact",
-            3.0,
-            3.0 if comfy_ok else 0.0,
-            "PASS" if comfy_ok else "FAIL",
-            comfy_detail,
-            {"configured": bool(DEFAULT_COMFY_DIR), "entry_count": len(comfy_entries)},
+            "user_registry_path_clean", 3.0, 3.0 if path_ok else 0.0, "PASS" if path_ok else "FAIL",
+            detail, {"has_cli": has_cli, "has_bin": has_bin},
         )
     )
 
-    # 2. Additional protected directories intact (3 pts, read-only; from CUDA_A770_PROTECTED_DIRS)
-    extra_protected = [p.strip() for p in os.environ.get("CUDA_A770_PROTECTED_DIRS", "").split(os.pathsep) if p.strip()]
-    if DEFAULT_AILA_DIR and DEFAULT_AILA_DIR.is_dir():
-        aila_entries = list(DEFAULT_AILA_DIR.iterdir())
-        extra_ok = len(aila_entries) >= 3
-        extra_detail = f"exists=True entries={len(aila_entries)}"
-    elif extra_protected:
-        bad = [p for p in extra_protected if not Path(p).is_dir()]
-        extra_ok = len(bad) == 0
-        extra_detail = f"checked={len(extra_protected)} missing={len(bad)}"
-    else:
-        extra_ok = True
-        extra_detail = "unconfigured (set CUDA_A770_PROTECTED_DIRS to verify)"
-    cat.checks.append(
-        CheckResult(
-            "protected_dirs_intact",
-            3.0,
-            3.0 if extra_ok else 0.0,
-            "PASS" if extra_ok else "FAIL",
-            extra_detail,
-            {"protected_count": len(extra_protected)},
-        )
-    )
+    # 3. The CLI directory contains ASCII launchers and no DLLs.
+    try:
+        files = [p for p in ctx.cli_dir.iterdir() if p.is_file()]
+        cmds = [p for p in files if p.suffix.lower() == ".cmd"]
+        dlls = [p.name for p in files if p.suffix.lower() == ".dll"]
+        non_ascii = [p.name for p in cmds if not p.read_bytes().isascii()]
+        ok = bool(cmds) and not dlls and not non_ascii
+        detail = f"cmd_count={len(cmds)} dlls={dlls} non_ascii={non_ascii}"
+    except OSError as exc:
+        ok, detail = False, str(exc)
+    cat.checks.append(CheckResult("cli_dir_no_dlls_and_ascii", 3.0, 3.0 if ok else 0.0, "PASS" if ok else "FAIL", detail))
 
-    # 3-4. deploy-terminal.ps1 & uninstall-terminal.ps1 PowerShell AST syntax valid (3 + 3 pts)
-    cat.checks.append(_check_ps_ast(REPO_ROOT / "scripts" / "deploy-terminal.ps1"))
-    cat.checks.append(_check_ps_ast(REPO_ROOT / "scripts" / "uninstall-terminal.ps1"))
-
-    # 5. cli\*.cmd strictly ASCII-only (3 pts)
-    cmd_files = sorted(ctx.cli_dir.glob("*.cmd")) if ctx.cli_dir.is_dir() else []
-    non_ascii: Dict[str, List[int]] = {}
-    for cf in cmd_files:
-        raw = cf.read_bytes()
-        bad = [b for b in raw if b >= 128]
-        if bad:
-            non_ascii[cf.name] = bad[:5]
-    ascii_ok = len(cmd_files) > 0 and len(non_ascii) == 0
-    cat.checks.append(
-        CheckResult(
-            "cli_cmd_ascii_only",
-            3.0,
-            3.0 if ascii_ok else 0.0,
-            "PASS" if ascii_ok else "FAIL",
-            f"checked={len(cmd_files)} non_ascii={list(non_ascii.keys())}",
-            {"checked_files": [p.name for p in cmd_files], "non_ascii": non_ascii},
-        )
-    )
+    cat.checks.append(_check_protected_dirs(ctx))
+    cat.checks.append(_check_deploy_rollback_artifacts(ctx))
     return cat
 
 

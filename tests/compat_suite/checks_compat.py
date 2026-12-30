@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .common import (
+    DEFAULT_BIN_DIR,
     CategoryResult,
     CheckResult,
     SuiteContext,
@@ -28,6 +29,10 @@ def _find_exe(ctx: SuiteContext, name: str) -> Optional[Path]:
     cand = ctx.bin_dir / name
     if cand.is_file():
         return cand
+    if re.fullmatch(r"test_[A-Za-z0-9_]+\.exe", name):
+        fallback = DEFAULT_BIN_DIR / name
+        if fallback.is_file():
+            return fallback
     return None
 
 

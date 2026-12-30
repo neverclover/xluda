@@ -1,4 +1,6 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <cctype>
 #include <cstdint>
@@ -10,6 +12,7 @@
 
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
+#include "cuda_a770/compute_cap.h"
 #include "igcl_telemetry.h"
 
 /* =========================================================================
@@ -845,7 +848,7 @@ nvmlReturn_t nvmlDeviceGetArchitecture(nvmlDevice_t device, nvmlDeviceArchitectu
     a770_device_info_t info{};
     nvmlReturn_t rc = query_info_and_tel(device, nullptr, &info, nullptr);
     if (rc != NVML_SUCCESS) return rc;
-    *arch = NVML_DEVICE_ARCH_AMPERE; /* matches reported compute cap 8.6 */
+    *arch = NVML_DEVICE_ARCH_AMPERE;
     return NVML_SUCCESS;
 }
 
@@ -1134,8 +1137,9 @@ nvmlReturn_t nvmlDeviceGetCudaComputeCapability(nvmlDevice_t device, int* major,
     int idx = -1;
     nvmlReturn_t rc = query_info_and_tel(device, &idx, nullptr, nullptr);
     if (rc != NVML_SUCCESS) return rc;
-    *major = 8;
-    *minor = 6;
+    const auto cc = a770::effective_compute_cap();
+    *major = cc.first;
+    *minor = cc.second;
     return NVML_SUCCESS;
 }
 

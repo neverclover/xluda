@@ -14,9 +14,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .paths import DEFAULT_TESTBED, DEFAULT_BIN_DIR
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TESTBED = Path(os.environ.get("CUDA_A770_TESTBED", str(REPO_ROOT / ".testbed")))
-DEFAULT_BIN_DIR = DEFAULT_TESTBED / "build" / "bin" / "Release"
 DEFAULT_INSTALL_ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "cuda-a770"
 DEFAULT_CLI_DIR = DEFAULT_INSTALL_ROOT / "cli"
 DEFAULT_INSTALLED_BIN_DIR = DEFAULT_INSTALL_ROOT / "bin"
@@ -214,6 +214,7 @@ def build_layer_a_env(ctx: SuiteContext, extra: Optional[Dict[str, str]] = None)
     oneapi_dirs = get_oneapi_bin_dirs(ctx.oneapi_root)
     prepend = [str(ctx.bin_dir)] + oneapi_dirs
     env["PATH"] = ";".join(prepend) + ";" + env.get("PATH", "")
+    env["CUDA_A770_TESTBED"] = str(DEFAULT_TESTBED)
     env["CUDA_A770_BIN_DIR"] = str(ctx.bin_dir)
     env["CUDA_A770_CACHE_DIR"] = str(ctx.cache_dir)
     env["ZES_ENABLE_SYSMAN"] = "1"

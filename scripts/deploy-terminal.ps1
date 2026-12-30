@@ -17,15 +17,18 @@
 param(
     [string]$SourceBinDir = "",
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA "cuda-a770"),
-    [string]$VenvPython = $(if ($env:CUDA_A770_PYTHON) { $env:CUDA_A770_PYTHON } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path ".venv\Scripts\python.exe" }),
+    [string]$VenvPython = $(if ($env:CUDA_A770_PYTHON) { $env:CUDA_A770_PYTHON } else { "" }),
     [string]$CacheDir = $(if ($env:CUDA_A770_CACHE_DIR) { $env:CUDA_A770_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA "cuda-a770\cache\ptx" }),
     [string]$HfHome = $(if ($env:HF_HOME) { $env:HF_HOME } else { Join-Path $env:LOCALAPPDATA "cuda-a770\hf_cache" }),
     [string]$OneApiRoot = "C:\Program Files (x86)\Intel\oneAPI",
-    [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path,
+    [string]$RepoRoot = "",
     [string]$TestbedRoot = $env:CUDA_A770_TESTBED
 )
 
 $ErrorActionPreference = "Stop"
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $scriptDir }
+if (-not $VenvPython) { $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe" }
 
 if (-not $TestbedRoot) { $TestbedRoot = $env:CUDA_A770_TESTBED }
 if (-not $SourceBinDir) {

@@ -1,4 +1,5 @@
 #include "ptx_internal.h"
+#include "cuda_a770/compute_cap.h"
 
 #include <algorithm>
 #include <cctype>
@@ -915,35 +916,12 @@ bool fatbin_extract_internal(
 }
 
 int get_effective_ptx_target_sm() {
-    int explicit_sm = env_int("CUDA_A770_PTX_TARGET_SM", 0);
-    if (explicit_sm > 0) return explicit_sm;
-
-    const char* cc_env = env_str("CUDA_A770_COMPUTE_CAP", "");
-    if (cc_env && cc_env[0] != '\0') {
-        std::string s(cc_env);
-        size_t dot = s.find('.');
-        if (dot != std::string::npos) {
-            int ma = std::atoi(s.substr(0, dot).c_str());
-            int mi = std::atoi(s.substr(dot + 1).c_str());
-            if (ma > 0 && mi >= 0 && mi < 10) {
-                return ma * 10 + mi;
-            }
-            if (ma > 0 && mi >= 10 && mi < 100) {
-                return ma * 10 + (mi / 10);
-            }
-        } else {
-            int val = std::atoi(s.c_str());
-            if (val >= 10) return val;
-            if (val > 0) return val * 10;
-        }
-    }
-    return 61;
+    return a770::effective_ptx_target_sm();
 }
 
 const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& entries) {
     if (entries.empty()) return nullptr;
-    int target_sm = get_effective_ptx_target_sm();
-    if (target_sm <= 0) target_sm = 61;
+    const int target_sm = get_effective_ptx_target_sm();
 
     /* Priority:
      * 1. Exact match arch == target_sm (highest ptx_ver)
@@ -1024,7 +1002,7 @@ extern "C" A770_PTX_API int a770_fatbin_extract_ptx(
         return 0;
     }
 
-    /* Select preferred SM PTX entry (default CUDA_A770_PTX_TARGET_SM=61) */
+    /* Select the preferred SM PTX entry. */
     const a770::FatbinPtxEntry* best = a770::select_best_ptx_entry(entries);
 
     if (out_ptx) {
