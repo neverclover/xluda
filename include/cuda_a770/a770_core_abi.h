@@ -173,6 +173,37 @@ A770_CORE_API int a770_kernel_launch(
     uint32_t num_args,
     int has_dynamic_smem_arg);
 
+typedef struct a770_graph_exec_s* a770_graph_exec_t;
+
+enum {
+    A770_L0_GNODE_KERNEL = 1,
+    A770_L0_GNODE_MEMCPY = 2,
+    A770_L0_GNODE_MEMSET = 3
+};
+
+typedef struct a770_l0_graph_node_desc_s {
+    uint32_t type;
+    a770_kernel_t kernel;
+    uint32_t grid_x, grid_y, grid_z;
+    uint32_t block_x, block_y, block_z;
+    uint32_t shared_mem_bytes;
+    uint32_t num_args;
+    uint32_t has_dynamic_smem_arg;
+    const void* const* arg_ptrs;
+    const size_t* arg_sizes;
+    void* dst;
+    const void* src;
+    size_t bytes;
+    int kind;
+    uint32_t memset_val;
+    uint32_t memset_elem_size;
+    size_t memset_count;
+} a770_l0_graph_node_desc_t;
+
+A770_CORE_API int a770_graph_exec_create(int device_index, const a770_l0_graph_node_desc_t* nodes, size_t count, a770_graph_exec_t* out_exec);
+A770_CORE_API int a770_graph_exec_launch(a770_graph_exec_t exec, a770_stream_t stream);
+A770_CORE_API int a770_graph_exec_destroy(a770_graph_exec_t exec);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 PROD_DIR = Path(__file__).resolve().parent
 DEFAULT_TESTBED = Path(os.environ.get("CUDA_A770_TESTBED", str(REPO_ROOT / ".testbed")))
 DEFAULT_BIN_DIR = DEFAULT_TESTBED / "build" / "bin" / "Release"
