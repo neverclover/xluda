@@ -356,7 +356,9 @@ struct NvcudaFunction {
     std::string name;
     a770_kernel_meta_t meta{};
     bool has_meta = false;
-    int max_dynamic_smem = 49152;
+    uint32_t hw_slm_bytes = 0;
+    uint32_t dynamic_smem_capacity = 0;
+    std::atomic<uint32_t> max_dynamic_smem{0};
     int preferred_smem_carveout = -1;
     int cache_config = 0;
     int shared_mem_config = 0;
@@ -853,10 +855,42 @@ NvcudaMemPool* get_or_create_default_pool(int dev) {
 }
 
 CUresult map_core_err(int rc) {
-    if (rc == 0) return CUDA_SUCCESS;
+    if (rc == CUDA_SUCCESS) return CUDA_SUCCESS;
     if (rc == -2) return CUDA_ERROR_OUT_OF_MEMORY;
     if (rc == -1) return CUDA_ERROR_INVALID_VALUE;
-    return CUDA_ERROR_UNKNOWN;
+    switch (rc) {
+        case CUDA_ERROR_INVALID_VALUE:
+        case CUDA_ERROR_OUT_OF_MEMORY:
+        case CUDA_ERROR_NOT_INITIALIZED:
+        case CUDA_ERROR_DEINITIALIZED:
+        case CUDA_ERROR_NO_DEVICE:
+        case CUDA_ERROR_INVALID_DEVICE:
+        case CUDA_ERROR_INVALID_IMAGE:
+        case CUDA_ERROR_INVALID_CONTEXT:
+        case CUDA_ERROR_CONTEXT_ALREADY_CURRENT:
+        case CUDA_ERROR_MAP_FAILED:
+        case CUDA_ERROR_ALREADY_MAPPED:
+        case CUDA_ERROR_NO_BINARY_FOR_GPU:
+        case CUDA_ERROR_INVALID_PTX:
+        case CUDA_ERROR_INVALID_GRAPHICS_CONTEXT:
+        case CUDA_ERROR_UNSUPPORTED_PTX_VERSION:
+        case CUDA_ERROR_INVALID_SOURCE:
+        case CUDA_ERROR_FILE_NOT_FOUND:
+        case CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND:
+        case CUDA_ERROR_SHARED_OBJECT_INIT_FAILED:
+        case CUDA_ERROR_INVALID_HANDLE:
+        case CUDA_ERROR_NOT_FOUND:
+        case CUDA_ERROR_NOT_READY:
+        case CUDA_ERROR_ILLEGAL_ADDRESS:
+        case CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES:
+        case CUDA_ERROR_LAUNCH_TIMEOUT:
+        case CUDA_ERROR_LAUNCH_FAILED:
+        case CUDA_ERROR_NOT_SUPPORTED:
+        case CUDA_ERROR_SYSTEM_NOT_READY:
+            return static_cast<CUresult>(rc);
+        default:
+            return CUDA_ERROR_UNKNOWN;
+    }
 }
 
 int mem_kind_from_cu(int srcType, int dstType) {
@@ -1852,7 +1886,7 @@ CUresult cuDeviceGetAttribute(int* pi, int attrib, CUdevice dev) {
     case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X: *pi = 2147483647; break;
     case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y: *pi = 65535; break;
     case CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z: *pi = 65535; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: *pi = 65536; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: *pi = static_cast<int>(info.local_mem_size); break;
     case CU_DEVICE_ATTRIBUTE_TOTAL_CONSTANT_MEMORY: *pi = 65536; break;
     case CU_DEVICE_ATTRIBUTE_WARP_SIZE: *pi = 32; break;
     case CU_DEVICE_ATTRIBUTE_MAX_PITCH: *pi = 2147483647; break;
@@ -1942,7 +1976,7 @@ CUresult cuDeviceGetAttribute(int* pi, int attrib, CUdevice dev) {
     case CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM: *pi = 1; break;
     case CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH: *pi = 1; break;
     case CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH: *pi = 0; break;
-    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: *pi = 65536; break;
+    case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: *pi = static_cast<int>(info.local_mem_size); break;
     case CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES: *pi = 0; break;
     case CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: *pi = 1; break;
     case CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES: *pi = 0; break;
@@ -1983,7 +2017,7 @@ CUresult cuDeviceGetProperties(CUdevprop* prop, CUdevice dev) {
     prop->maxGridSize[0] = 2147483647;
     prop->maxGridSize[1] = 65535;
     prop->maxGridSize[2] = 65535;
-    prop->sharedMemPerBlock = 65536;
+    prop->sharedMemPerBlock = static_cast<int>(info.local_mem_size);
     prop->totalConstantMemory = 65536;
     prop->SIMDWidth = 32;
     prop->memPitch = 2147483647;
@@ -3468,6 +3502,22 @@ CUresult cuModuleUnload(CUmodule hmod) {
     return CUDA_SUCCESS;
 }
 
+static CUresult init_function_properties(NvcudaFunction* fn, a770_kernel_t kernel) {
+    // Query before the first launch, while no dynamic local argument is bound.
+    int rc = a770_kernel_get_properties(kernel, &fn->num_args, &fn->max_wg_size, &fn->local_mem_bytes,
+                                        &fn->private_mem_bytes, &fn->spill_mem_bytes, &fn->req_sg_size);
+    if (rc != CUDA_SUCCESS) return map_core_err(rc);
+
+    a770_device_info_t info{};
+    rc = a770_get_device_info(fn->module->device, &info);
+    if (rc != CUDA_SUCCESS) return map_core_err(rc);
+    fn->hw_slm_bytes = info.local_mem_size ? info.local_mem_size : 65536u;
+    fn->dynamic_smem_capacity = (fn->local_mem_bytes < fn->hw_slm_bytes)
+        ? (fn->hw_slm_bytes - fn->local_mem_bytes) : 0u;
+    fn->max_dynamic_smem.store(fn->dynamic_smem_capacity, std::memory_order_relaxed);
+    return CUDA_SUCCESS;
+}
+
 CUresult cuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name) {
     if (!hfunc || !name) return CUDA_ERROR_INVALID_VALUE;
     if (!is_live_module(hmod)) return CUDA_ERROR_INVALID_HANDLE;
@@ -3486,7 +3536,7 @@ CUresult cuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name)
             return CUDA_ERROR_INVALID_IMAGE;
         }
         /* Fast O(N) scan verifying the .entry exists in PTX without running ocloc yet;
-         * actual ocloc compilation is deferred to ensure_lazy_func_compiled() on first launch
+         * actual ocloc compilation is deferred until launch or a resource query
          * so giant uber-modules like Blender Cycles (82 entries, ~10 launched) never compile
          * 70+ unused kernels upfront. */
         size_t slice_len = 0;
@@ -3542,18 +3592,23 @@ CUresult cuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name)
         fn->has_meta = true;
         fn->req_sg_size = fn->meta.req_sub_group_size ? fn->meta.req_sub_group_size : 32;
     }
-    a770_kernel_get_properties(core_kernel, &fn->num_args, &fn->max_wg_size, &fn->local_mem_bytes,
-                               &fn->private_mem_bytes, &fn->spill_mem_bytes, &fn->req_sg_size);
-    if (fn->max_wg_size == 0) fn->max_wg_size = 1024;
+    const CUresult props_result = init_function_properties(fn, core_kernel);
+    if (props_result != CUDA_SUCCESS) {
+        a770_kernel_destroy(core_kernel);
+        delete fn;
+        return props_result;
+    }
     {
         std::unique_lock<std::shared_mutex> glk(g_mod_mtx);
-        g_functions.insert(fn);
-    }
-    {
         std::lock_guard<std::mutex> mlk(mod->mtx);
-        mod->functions[name] = fn;
+        auto [it, inserted] = mod->functions.emplace(name, fn);
+        if (inserted) g_functions.insert(fn);
+        *hfunc = it->second;
     }
-    *hfunc = fn;
+    if (*hfunc != fn) {
+        a770_kernel_destroy(core_kernel);
+        delete fn;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -3758,14 +3813,24 @@ CUresult cuKernelGetFunction(CUfunction* pFunc, CUkernel kernel) {
 CUresult cuFuncGetAttribute(int* pi, int attrib, CUfunction hfunc);
 CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value);
 CUresult cuGraphDestroy(CUgraph hGraph);
+static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn);
+
+static CUresult validate_kernel_device(CUkernel kernel, CUdevice dev) {
+    if (!is_live_func(kernel)) return CUDA_ERROR_INVALID_HANDLE;
+    auto* fn = static_cast<NvcudaFunction*>(kernel);
+    if (!fn->module) return CUDA_ERROR_INVALID_HANDLE;
+    return fn->module->device == dev ? CUDA_SUCCESS : CUDA_ERROR_INVALID_DEVICE;
+}
 
 CUresult cuKernelGetAttribute(int* pi, int attrib, CUkernel kernel, CUdevice dev) {
-    (void)dev;
+    const CUresult r = validate_kernel_device(kernel, dev);
+    if (r != CUDA_SUCCESS) return r;
     return cuFuncGetAttribute(pi, attrib, kernel);
 }
 
 CUresult cuKernelSetAttribute(int attrib, int val, CUkernel kernel, CUdevice dev) {
-    (void)dev;
+    const CUresult r = validate_kernel_device(kernel, dev);
+    if (r != CUDA_SUCCESS) return r;
     return cuFuncSetAttribute(kernel, attrib, val);
 }
 
@@ -3774,6 +3839,11 @@ CUresult cuFuncGetAttribute(int* pi, int attrib, CUfunction hfunc) {
     if (!pi) return CUDA_ERROR_INVALID_VALUE;
     if (!is_live_func(hfunc)) return CUDA_ERROR_INVALID_HANDLE;
     auto* fn = static_cast<NvcudaFunction*>(hfunc);
+    if (attrib == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK || attrib == CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES ||
+        attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES || attrib == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
+        const CUresult r = ensure_lazy_func_compiled(fn);
+        if (r != CUDA_SUCCESS) return r;
+    }
     switch (attrib) {
     case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: *pi = static_cast<int>(fn->max_wg_size ? fn->max_wg_size : 1024); break;
     case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: *pi = static_cast<int>(fn->local_mem_bytes); break;
@@ -3783,7 +3853,9 @@ CUresult cuFuncGetAttribute(int* pi, int attrib, CUfunction hfunc) {
     case CU_FUNC_ATTRIBUTE_PTX_VERSION: *pi = 80; break;
     case CU_FUNC_ATTRIBUTE_BINARY_VERSION: *pi = 86; break;
     case CU_FUNC_ATTRIBUTE_CACHE_MODE_CA: *pi = 0; break;
-    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: *pi = fn->max_dynamic_smem; break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
+        *pi = static_cast<int>(fn->max_dynamic_smem.load(std::memory_order_relaxed));
+        break;
     case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: *pi = fn->preferred_smem_carveout; break;
     default: *pi = 0; break;
     }
@@ -3794,7 +3866,17 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
     if (!is_live_func(hfunc)) return CUDA_ERROR_INVALID_HANDLE;
     auto* fn = static_cast<NvcudaFunction*>(hfunc);
     switch (attrib) {
-    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: fn->max_dynamic_smem = value; break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: {
+        if (value < 0) return CUDA_ERROR_INVALID_VALUE;
+        const CUresult r = ensure_lazy_func_compiled(fn);
+        if (r != CUDA_SUCCESS) return r;
+        const auto bytes = static_cast<uint32_t>(value);
+        if (static_cast<uint64_t>(bytes) + fn->local_mem_bytes > fn->hw_slm_bytes) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        fn->max_dynamic_smem.store(bytes, std::memory_order_relaxed);
+        break;
+    }
     case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: fn->preferred_smem_carveout = value; break;
     default: break;
     }
@@ -3872,9 +3954,13 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
         fn->has_meta = true;
         fn->req_sg_size = fn->meta.req_sub_group_size ? fn->meta.req_sub_group_size : 32;
     }
-    a770_kernel_get_properties(core_kernel, &fn->num_args, &fn->max_wg_size, &fn->local_mem_bytes,
-                               &fn->private_mem_bytes, &fn->spill_mem_bytes, &fn->req_sg_size);
-    if (fn->max_wg_size == 0) fn->max_wg_size = 1024;
+    const CUresult props_result = init_function_properties(fn, core_kernel);
+    if (props_result != CUDA_SUCCESS) {
+        a770_kernel_destroy(core_kernel);
+        a770_module_destroy(sub_core_mod);
+        a770_compiled_destroy(sub_ptx_mod);
+        return props_result;
+    }
 
     {
         std::lock_guard<std::mutex> mlk(mod->mtx);
@@ -3883,7 +3969,7 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
     fn->synced_globals_gen = 0;
     fn->core_kernel = core_kernel;
     fn->compiled.store(true, std::memory_order_release);
-    A770_TRACE("Lazy kernel compiled on-launch (%p): mod=%p name='%s' bin=%zu cache_hit=%d",
+    A770_TRACE("Lazy kernel compiled (%p): mod=%p name='%s' bin=%zu cache_hit=%d",
                static_cast<void*>(fn), static_cast<void*>(mod), fn->name.c_str(),
                bin_size, a770_compiled_was_cache_hit(sub_ptx_mod));
     return CUDA_SUCCESS;
@@ -3906,6 +3992,10 @@ CUresult cuLaunchKernel(
     auto* fn = static_cast<NvcudaFunction*>(f);
     CUresult comp_r = ensure_lazy_func_compiled(fn);
     if (comp_r != CUDA_SUCCESS) return comp_r;
+    if (sharedMemBytes > fn->max_dynamic_smem.load(std::memory_order_relaxed) ||
+        static_cast<uint64_t>(sharedMemBytes) + fn->local_mem_bytes > fn->hw_slm_bytes) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
 
     std::vector<const void*> arg_ptrs;
     std::vector<size_t> arg_sizes;
@@ -3953,9 +4043,9 @@ CUresult cuLaunchKernel(
         arg_sizes.empty() ? nullptr : arg_sizes.data(),
         static_cast<uint32_t>(arg_ptrs.size()),
         uses_dyn_smem);
-    if (rc != 0) {
+    if (rc != CUDA_SUCCESS) {
         A770_WARN("a770_kernel_launch('%s') failed rc=%d", fn->name.c_str(), rc);
-        return CUDA_ERROR_LAUNCH_FAILED;
+        return map_core_err(rc);
     }
     return CUDA_SUCCESS;
 }
@@ -3986,11 +4076,20 @@ CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* numBlocks, CU
     if (!is_live_func(func)) return CUDA_ERROR_INVALID_HANDLE;
     if (blockSize <= 0) return CUDA_ERROR_INVALID_VALUE;
     auto* fn = static_cast<NvcudaFunction*>(func);
+    const CUresult r = ensure_lazy_func_compiled(fn);
+    if (r != CUDA_SUCCESS) return r;
+    if (static_cast<uint32_t>(blockSize) > fn->max_wg_size ||
+        dynamicSMemSize > fn->max_dynamic_smem.load(std::memory_order_relaxed) ||
+        static_cast<uint64_t>(fn->local_mem_bytes) + dynamicSMemSize > fn->hw_slm_bytes) {
+        *numBlocks = 0;
+        return CUDA_SUCCESS;
+    }
+
     int by_threads = 1536 / blockSize;
     size_t total_smem = static_cast<size_t>(fn->local_mem_bytes) + dynamicSMemSize;
+    // The occupancy estimate uses the aggregate budget per multiprocessor.
     int by_smem = (total_smem > 0) ? static_cast<int>(131072 / total_smem) : 16;
-    int blocks = std::min({by_threads, by_smem, 16});
-    *numBlocks = std::max(blocks, 1);
+    *numBlocks = std::min({by_threads, by_smem, 16});
     return CUDA_SUCCESS;
 }
 
@@ -4257,7 +4356,9 @@ CUresult cuOccupancyAvailableDynamicSMemPerBlock(size_t* dynamicSmemSize, CUfunc
     if (!dynamicSmemSize) return CUDA_ERROR_INVALID_VALUE;
     if (!is_live_func(func)) return CUDA_ERROR_INVALID_HANDLE;
     auto* fn = static_cast<NvcudaFunction*>(func);
-    *dynamicSmemSize = static_cast<size_t>(fn->max_dynamic_smem > 0 ? fn->max_dynamic_smem : 49152);
+    const CUresult r = ensure_lazy_func_compiled(fn);
+    if (r != CUDA_SUCCESS) return r;
+    *dynamicSmemSize = fn->max_dynamic_smem.load(std::memory_order_relaxed);
     return CUDA_SUCCESS;
 }
 

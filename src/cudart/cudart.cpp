@@ -493,7 +493,7 @@ cudaError_t cudaGetDeviceProperties_v2(cudaDeviceProp_a770* prop, int device) {
     prop->luidDeviceNodeMask = 1u << (device & 31);
 
     prop->totalGlobalMem = static_cast<size_t>(info.total_mem_bytes);
-    prop->sharedMemPerBlock = 65536;
+    prop->sharedMemPerBlock = info.local_mem_size;
     prop->regsPerBlock = 65536;
     prop->warpSize = 32;
     prop->memPitch = 2147483647;
@@ -567,7 +567,7 @@ cudaError_t cudaGetDeviceProperties_v2(cudaDeviceProp_a770* prop, int device) {
     prop->canUseHostPointerForRegisteredMem = 1;
     prop->cooperativeLaunch = 1;
     prop->cooperativeMultiDeviceLaunch = 0;
-    prop->sharedMemPerBlockOptin = 65536;
+    prop->sharedMemPerBlockOptin = info.local_mem_size;
     prop->pageableMemoryAccessUsesHostPageTables = 0;
     prop->directManagedMemAccessFromHost = 1;
     prop->maxBlocksPerMultiProcessor = 16;
@@ -1401,17 +1401,22 @@ cudaError_t cudaFuncGetAttributes(cudaFuncAttributes_a770* attr, const void* fun
     CUfunction cu_fn = nullptr;
     cudaError_t e = resolve_function(func, &cu_fn);
     if (e != cudaSuccess) return e;
-    int v = 0;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, cu_fn) == CUDA_SUCCESS) attr->sharedSizeBytes = static_cast<size_t>(v);
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES, cu_fn) == CUDA_SUCCESS) attr->constSizeBytes = static_cast<size_t>(v);
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, cu_fn) == CUDA_SUCCESS) attr->localSizeBytes = static_cast<size_t>(v);
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, cu_fn) == CUDA_SUCCESS) attr->maxThreadsPerBlock = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_NUM_REGS, cu_fn) == CUDA_SUCCESS) attr->numRegs = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_PTX_VERSION, cu_fn) == CUDA_SUCCESS) attr->ptxVersion = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_BINARY_VERSION, cu_fn) == CUDA_SUCCESS) attr->binaryVersion = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_CACHE_MODE_CA, cu_fn) == CUDA_SUCCESS) attr->cacheModeCA = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, cu_fn) == CUDA_SUCCESS) attr->maxDynamicSharedSizeBytes = v;
-    if (cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, cu_fn) == CUDA_SUCCESS) attr->preferredShmemCarveout = v;
+    int values[CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT + 1]{};
+    for (int attrib = CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK;
+         attrib <= CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT; ++attrib) {
+        const CUresult r = cuFuncGetAttribute(&values[attrib], attrib, cu_fn);
+        if (r != CUDA_SUCCESS) return map_cu(r);
+    }
+    attr->sharedSizeBytes = static_cast<size_t>(values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES]);
+    attr->constSizeBytes = static_cast<size_t>(values[CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES]);
+    attr->localSizeBytes = static_cast<size_t>(values[CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES]);
+    attr->maxThreadsPerBlock = values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK];
+    attr->numRegs = values[CU_FUNC_ATTRIBUTE_NUM_REGS];
+    attr->ptxVersion = values[CU_FUNC_ATTRIBUTE_PTX_VERSION];
+    attr->binaryVersion = values[CU_FUNC_ATTRIBUTE_BINARY_VERSION];
+    attr->cacheModeCA = values[CU_FUNC_ATTRIBUTE_CACHE_MODE_CA];
+    attr->maxDynamicSharedSizeBytes = values[CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES];
+    attr->preferredShmemCarveout = values[CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT];
     return cudaSuccess;
 }
 
