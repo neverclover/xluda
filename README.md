@@ -1,8 +1,10 @@
-# cuda-a770
+# XLUDA
 
-A **dual-layer Windows CUDA compatibility & high-frequency AI acceleration stack** for the **Intel Arc A770 (DG2 / Xe-HPG)**.
+*Formerly `cuda-a770` — a **dual-layer Windows CUDA compatibility & high-frequency AI acceleration stack** for the **Intel Arc A770 (DG2 / Xe-HPG)**.*
 
-`cuda-a770` brings unmodified PTX-bearing CUDA applications, math/ML runtimes, and modern PyTorch CUDA-only ecosystems onto Intel Arc GPUs **without touching `C:\Windows\System32`** and with full one-command reversibility.
+**XLUDA** brings unmodified PTX-bearing CUDA applications, math/ML runtimes, and modern PyTorch CUDA-only ecosystems onto Intel Arc GPUs **without touching `C:\Windows\System32`** and with full one-command reversibility.
+
+> **Naming note:** The project and repository have been renamed to **XLUDA** (`neverclover/xluda`). To preserve compatibility with existing builds, tests, and local deployments, internal CLI commands (`cuda-a770-*`), the Python package (`cuda_a770`), environment variables (`CUDA_A770_*`), and the default install path (`%LOCALAPPDATA%\cuda-a770`) currently retain the `cuda-a770` identifier.
 
 ---
 
@@ -33,7 +35,7 @@ A **dual-layer Windows CUDA compatibility & high-frequency AI acceleration stack
 
 ## Honest Architectural Boundaries
 
-1. **SASS-only Windows binaries (no PTX)**: `cuda-a770` translates PTX (not proprietary NVIDIA SASS). For example, the official Windows `torch 2.5.1+cu124` wheel ships `0/411` PTX fatbins (`3,041` SASS-only CUBINs): device discovery, raw H2D/D2H (`0.0` error), `cuBLAS`, and `cuDNN` work natively (`3/5` stages), while ATen CUDA elementwise/fill kernels require Layer B (`torch.xpu`). By contrast, `onnxruntime-gpu==1.26.0` ships `230/230` fatbins with `sm_90` PTX and runs `47/47` nodes on `CUDAExecutionProvider`.
+1. **SASS-only Windows binaries (no PTX)**: XLUDA translates PTX (not proprietary NVIDIA SASS). For example, the official Windows `torch 2.5.1+cu124` wheel ships `0/411` PTX fatbins (`3,041` SASS-only CUBINs): device discovery, raw H2D/D2H (`0.0` error), `cuBLAS`, and `cuDNN` work natively (`3/5` stages), while ATen CUDA elementwise/fill kernels require Layer B (`torch.xpu`). By contrast, `onnxruntime-gpu==1.26.0` ships `230/230` fatbins with `sm_90` PTX and runs `47/47` nodes on `CUDAExecutionProvider`.
 2. **CuPy `13.4.1`**: `cupy.RawKernel` passes (`297–334 GB/s`), while `ElementwiseKernel`/`fft2` (`cupy/complex.cuh` CCCL C++ headers), `ReductionKernel`, legacy Cython `cublas`/`cusolver`/`cusparse` symbol sets, and signed `ssize_t` handling of Intel L0 canonical high GPU VAs (`0xffff...`) in `curand.pyx`/`cuda.core` remain open.
 3. **DG2 hardware differences**: Intel Arc A770 lacks native hardware FP8 Tensor Cores (FP8 `_scaled_mm` runs overflow-safe BF16 XMX with FP32 epilogue). Generic Triton-XPU `32×32` INT8 SageAttention loops spill registers on DG2 and are slower than native oneDNN/Xe XMX SDPA, so `CUDA_A770_SAGE_BACKEND=auto` defaults to fast XPU SDPA while keeping `triton_int8` opt-in.
 4. **Uncovered NVIDIA subsystems**: NVENC/NVDEC (use Intel QSV), OptiX ray tracing, NCCL multi-GPU comms, and CUDA–OpenGL/DirectX/Vulkan interop.
