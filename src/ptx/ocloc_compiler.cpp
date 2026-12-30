@@ -1459,12 +1459,12 @@ A770_PTX_API int a770_ptx_compile_image(
     if (can_cache) {
         int target_sm = a770::get_effective_ptx_target_sm();
         const std::string& build_fp = a770::get_build_translator_fingerprint();
-        const char* salt = a770::env_str("CUDA_A770_CACHE_SALT", "");
+        const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
         a770::Sha256 h;
         const char* tag = "a770_ptx_v3";
         h.update(tag, std::strlen(tag));
         h.update(build_fp.data(), build_fp.size());
-        if (salt && salt[0] != '\0') h.update(salt, std::strlen(salt));
+        if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
         h.update(&is_opencl_source, sizeof(is_opencl_source));
         h.update(&fp64_mode, sizeof(fp64_mode));
         h.update(&target_sm, sizeof(target_sm));
@@ -1517,12 +1517,12 @@ A770_PTX_API int a770_ptx_compile_image(
             if (!can_cache && !ptx_text.empty()) {
                 int target_sm = a770::get_effective_ptx_target_sm();
                 const std::string& build_fp = a770::get_build_translator_fingerprint();
-                const char* salt = a770::env_str("CUDA_A770_CACHE_SALT", "");
+                const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
                 a770::Sha256 h;
                 const char* tag = "a770_ptx_v3";
                 h.update(tag, std::strlen(tag));
                 h.update(build_fp.data(), build_fp.size());
-                if (salt && salt[0] != '\0') h.update(salt, std::strlen(salt));
+                if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
                 h.update(&fp64_mode, sizeof(fp64_mode));
                 h.update(&target_sm, sizeof(target_sm));
                 h.update(dev, std::strlen(dev));
@@ -1774,7 +1774,7 @@ A770_PTX_API int a770_ptx_compile_single_entry(
     int fp64_mode = a770::fp64_fast_mode() ? 1 : 0;
     int target_sm = a770::get_effective_ptx_target_sm();
     const std::string& build_fp = a770::get_build_translator_fingerprint();
-    const char* salt = a770::env_str("CUDA_A770_CACHE_SALT", "");
+    const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
 
     std::string cache_dir = a770::get_cache_dir();
     std::string cache_key;
@@ -1784,7 +1784,7 @@ A770_PTX_API int a770_ptx_compile_single_entry(
         const char* tag = "a770_ptx_single_v3";
         h.update(tag, std::strlen(tag));
         h.update(build_fp.data(), build_fp.size());
-        if (salt && salt[0] != '\0') h.update(salt, std::strlen(salt));
+        if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
         h.update(&fp64_mode, sizeof(fp64_mode));
         h.update(&target_sm, sizeof(target_sm));
         h.update(dev, std::strlen(dev));

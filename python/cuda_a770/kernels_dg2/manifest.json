@@ -116,6 +116,42 @@
     "softmax_f16.zebin": {
       "sha256": "32c74257952bd5878da194a3e6bf613d0ca31bb472857d817241b41a7ef4e531",
       "bytes": 24184
+    },
+    "paged_decode_f16_d128.zebin": {
+      "sha256": "3034672f385b6fa45e9ebe3caddb22999d5f857b166c17230f809a5c8975111d",
+      "bytes": 30464,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS20PagedDecodeF16KernelILi128EE",
+      "num_args": 12
+    },
+    "paged_decode_f16_d64.zebin": {
+      "sha256": "cda274fc708366a985b3a2073f2e72418f235d132b5c84cfe02ebed9daedba48",
+      "bytes": 29888,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS20PagedDecodeF16KernelILi64EE",
+      "num_args": 12
+    },
+    "seq_lens_from_csr.zebin": {
+      "sha256": "80c0b9d83bcc7bab561287d260059a1ce2051c5d8b0007afa558d7cbe59cafca",
+      "bytes": 5368,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS20SeqLensFromCsrKernel",
+      "num_args": 5
+    },
+    "silu_and_mul_f16.zebin": {
+      "sha256": "5a0b0ceb18d594ec3340d8623ca166ee56a873a1b88b249cc83c86a46d6c8a19",
+      "bytes": 9104,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS19SiluAndMulF16Kernel",
+      "num_args": 4
+    },
+    "gelu_and_mul_f16.zebin": {
+      "sha256": "95110f99505d368e8a321eec1683250e3d5d576f3ba51bda6b812791f22a7826",
+      "bytes": 11640,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS19GeluAndMulF16Kernel",
+      "num_args": 4
     }
-  }
+  },
+  "custom_kernel_sources": "src/esimd_kernels (XLUDA paged decode ESIMD; math reference Aurex MIT, scripts/build_esimd_kernels.py)"
 }

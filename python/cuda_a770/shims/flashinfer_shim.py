@@ -866,6 +866,35 @@ class BatchDecodeWithPagedKVCacheWrapper:
         bsz, hq, d = q.shape
         device = q.device
 
+        if (
+            not return_lse
+            and win_eff < 0
+            and (cap_eff is None or float(cap_eff) <= 0.0)
+            and (not pos_eff or pos_eff.upper() == "NONE")
+        ):
+            try:
+                from . import esimd_l0 as _esimd_l0
+                pd_out = _esimd_l0.try_paged_sdpa_decode(
+                    q,
+                    k_cache,
+                    v_cache,
+                    p["indptr"],
+                    p["indices"],
+                    p["last_page_len"],
+                    p["page_size"],
+                    self.kv_layout,
+                    base_scale,
+                    num_heads_q=p["num_qo_heads"],
+                    num_heads_kv=p["num_kv_heads"],
+                )
+            except Exception:
+                pd_out = None
+            if pd_out is not None:
+                v_mul_pd = 1.0 if v_scale is None else float(v_scale)
+                if v_mul_pd != 1.0:
+                    pd_out = pd_out * v_mul_pd
+                return pd_out
+
         k_seq, v_seq, seq_lens, max_sk = _gather_paged_kv_for_batch(
             k_cache,
             v_cache,
@@ -1127,6 +1156,14 @@ def apply_llama31_rope(
 
 def silu_and_mul(input: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Drop-in ``flashinfer.activation.silu_and_mul``."""
+    if input.dtype == torch.float16:
+        try:
+            from . import esimd_l0 as _esimd_l0
+            res_l0 = _esimd_l0.try_silu_and_mul(input, out=out)
+            if res_l0 is not None:
+                return res_l0
+        except Exception:
+            pass
     d = input.shape[-1] // 2
     x1 = input[..., :d].float()
     x2 = input[..., d:].float()
@@ -1139,6 +1176,14 @@ def silu_and_mul(input: torch.Tensor, out: Optional[torch.Tensor] = None) -> tor
 
 def gelu_and_mul(input: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Drop-in ``flashinfer.activation.gelu_and_mul`` (tanh approximation)."""
+    if input.dtype == torch.float16:
+        try:
+            from . import esimd_l0 as _esimd_l0
+            res_l0 = _esimd_l0.try_gelu_and_mul(input, out=out)
+            if res_l0 is not None:
+                return res_l0
+        except Exception:
+            pass
     d = input.shape[-1] // 2
     x1 = input[..., :d].float()
     x2 = input[..., d:].float()

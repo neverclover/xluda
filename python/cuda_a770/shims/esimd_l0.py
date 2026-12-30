@@ -135,6 +135,11 @@ class _Runtime:
         self._kernels = {}   # (ze_ctx, stem) -> ze_kernel_handle_t
         # CL slot pools per (is_imm, native_queue) for non-immediate queues
         self._pools = {}     # nat_queue -> dict(cl=[], fence=[], busy=[], cur=0)
+        self._arg_cache = {}  # signature tuple -> (ctypes scalar objs, int addr list)
+        self._gc_obj = _Gc(0, 1, 1)
+        self._gc_ptr = C.byref(self._gc_obj)
+        self._cl_arr = (C.c_void_p * 1)()
+        self._cur_stream_fn = None
 
 
     @staticmethod
@@ -169,7 +174,9 @@ class _Runtime:
         raise RuntimeError("no L0 device found")
 
     def _stream_info(self, torch_mod):
-        qptr = torch_mod.xpu.current_stream().sycl_queue
+        if self._cur_stream_fn is None:
+            self._cur_stream_fn = torch_mod.xpu.current_stream
+        qptr = self._cur_stream_fn().sycl_queue
         if not qptr:
             raise RuntimeError("empty sycl_queue")
         is_imm = C.c_int32(0)
@@ -262,49 +269,62 @@ class _Runtime:
             ze_dev = self._device_for_context(ze_ctx, sample_ptr)
             hk = self._get_kernel(ze_ctx, ze_dev, stem)
 
-            # set args under lock (ctypes releases GIL during C calls)
-            bufs = []
+            sig = tuple((a[0], a[2]) for a in args)
+            cached = self._arg_cache.get(sig)
+            if cached is None:
+                bufs = []
+                for kind, _, _ in args:
+                    if kind == "ptr":
+                        bufs.append(C.c_uint64(0))
+                    elif kind == "i32":
+                        bufs.append(C.c_int32(0))
+                    elif kind == "f32":
+                        bufs.append(C.c_float(0.0))
+                    else:
+                        raise ValueError(kind)
+                addrs = [C.addressof(b) for b in bufs]
+                self._arg_cache[sig] = (bufs, addrs)
+            else:
+                bufs, addrs = cached
+            set_arg = self.z.zeKernelSetArgumentValue
             for i, (kind, val, sz) in enumerate(args):
-                if kind == "ptr":
-                    b = C.c_uint64(int(val))
-                elif kind == "i32":
-                    b = C.c_int32(int(val))
-                elif kind == "f32":
-                    b = C.c_float(float(val))
+                if kind == "f32":
+                    bufs[i].value = float(val)
                 else:
-                    raise ValueError(kind)
-                bufs.append(b)
-                rc = self.z.zeKernelSetArgumentValue(C.c_void_p(hk), i, sz, C.byref(b))
+                    bufs[i].value = int(val)
+                rc = set_arg(hk, i, sz, addrs[i])
                 if rc != 0:
                     return False
-            rc = self.z.zeKernelSetGroupSize(C.c_void_p(hk), bx, 1, 1)
+            rc = self.z.zeKernelSetGroupSize(hk, bx, 1, 1)
             if rc != 0:
                 return False
 
-            # Flush pending SYCL batch before our L0 append to preserve stream order
-            self.fn_prod(C.c_void_p(qptr))
-            gc = _Gc(gx, 1, 1)
+            self.fn_prod(qptr)
+            gc = self._gc_obj
+            gc.x = gx
+            gc_ptr = self._gc_ptr
+            zcl = self.z.zeCommandListAppendLaunchKernel
             if is_imm == 1:
-                rc = self.z.zeCommandListAppendLaunchKernel(C.c_void_p(nat), C.c_void_p(hk), C.byref(gc), None, 0, None)
+                rc = zcl(nat, hk, gc_ptr, None, 0, None)
                 return rc == 0
 
             pool = self._pool_for_queue(nat, ze_ctx, ze_dev)
             s = pool["cur"]
             if pool["busy"][s]:
-                rc = self.z.zeFenceHostSynchronize(C.c_void_p(pool["fence"][s]), C.c_uint64(0xFFFFFFFFFFFFFFFF))
+                rc = self.z.zeFenceHostSynchronize(pool["fence"][s], 0xFFFFFFFFFFFFFFFF)
                 if rc != 0:
                     return False
-                self.z.zeCommandListReset(C.c_void_p(pool["cl"][s]))
+                self.z.zeCommandListReset(pool["cl"][s])
                 pool["busy"][s] = False
             cl = pool["cl"][s]
-            rc = self.z.zeCommandListAppendLaunchKernel(C.c_void_p(cl), C.c_void_p(hk), C.byref(gc), None, 0, None)
+            rc = zcl(cl, hk, gc_ptr, None, 0, None)
             if rc != 0:
                 return False
-            self.z.zeFenceReset(C.c_void_p(pool["fence"][s]))
-            if self.z.zeCommandListClose(C.c_void_p(cl)) != 0:
+            self.z.zeFenceReset(pool["fence"][s])
+            if self.z.zeCommandListClose(cl) != 0:
                 return False
-            cl_arr = (C.c_void_p * 1)(cl)
-            rc = self.z.zeCommandQueueExecuteCommandLists(C.c_void_p(nat), 1, cl_arr, C.c_void_p(pool["fence"][s]))
+            self._cl_arr[0] = cl
+            rc = self.z.zeCommandQueueExecuteCommandLists(nat, 1, self._cl_arr, pool["fence"][s])
             if rc != 0:
                 return False
             pool["busy"][s] = True
@@ -445,3 +465,147 @@ def try_sdpa_decode(q, k_cache, v_cache, seq_len: int, max_seq_len: int, scale=N
     except Exception:
         return None
 
+
+
+def try_paged_sdpa_decode(
+    q,
+    k_cache,
+    v_cache,
+    indptr,
+    indices,
+    last_page_len,
+    page_size: int,
+    kv_layout: str,
+    scale=None,
+    num_heads_q: int | None = None,
+    num_heads_kv: int | None = None,
+):
+    """Zero-host-sync paged decode SDPA using XLUDA's ESIMD kernels on torch's L0 stream.
+
+    Reads seq_lens on GPU (computed by a tiny L0 ESIMD kernel from indptr/last_page_len),
+    never calls .item() or synchronizes host on GPU metadata. Returns None to fall back.
+    """
+    try:
+        import torch
+        if q.dtype != torch.float16 or k_cache.dtype != torch.float16 or v_cache.dtype != torch.float16:
+            return None
+        if q.requires_grad or k_cache.requires_grad or v_cache.requires_grad:
+            return None
+        if q.ndim != 3 or k_cache.ndim != 4 or v_cache.ndim != 4 or k_cache.shape != v_cache.shape:
+            return None
+        if not (q.is_contiguous() and k_cache.is_contiguous() and v_cache.is_contiguous()):
+            return None
+        layout = str(kv_layout).upper()
+        if layout not in ("NHD", "HND"):
+            return None
+
+        b, hq, d = (int(v) for v in q.shape)
+        if b <= 0 or hq <= 0 or d not in (64, 128):
+            return None
+        ps = int(page_size)
+        if ps <= 0:
+            return None
+        if layout == "NHD":
+            _, ps_k, hkv, d_k = (int(v) for v in k_cache.shape)
+            layout_is_hnd = 0
+        else:
+            _, hkv, ps_k, d_k = (int(v) for v in k_cache.shape)
+            layout_is_hnd = 1
+        if d_k != d or ps_k != ps or hkv <= 0 or (hq % hkv) != 0:
+            return None
+        if num_heads_q is not None and int(num_heads_q) != hq:
+            return None
+        if num_heads_kv is not None and int(num_heads_kv) != hkv:
+            return None
+
+        scale_f = (d ** -0.5) if scale is None else float(scale)
+        if scale_f <= 0.0 or scale_f != scale_f:
+            return None
+
+        if indptr.numel() != b + 1 or last_page_len.numel() != b or indices.numel() <= 0:
+            return None
+        dev = q.device
+        if dev.type != "xpu":
+            return None
+        ip32 = indptr.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        idx32 = indices.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        lpl32 = last_page_len.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+
+        rt = _rt()
+        if rt is None:
+            return None
+
+        seq_lens = torch.empty((b,), dtype=torch.int32, device=dev)
+        out = torch.empty((b, hq, d), dtype=torch.float16, device=dev)
+        if (q.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() | out.data_ptr()) & 63:
+            return None
+
+        gx_meta = (b + 63) // 64
+        ok_meta = rt.launch("seq_lens_from_csr", gx_meta, 64, [
+            ("ptr", ip32.data_ptr(), 8),
+            ("ptr", lpl32.data_ptr(), 8),
+            ("ptr", seq_lens.data_ptr(), 8),
+            ("i32", ps, 4),
+            ("i32", b, 4),
+        ], ip32.data_ptr(), torch)
+        if not ok_meta:
+            return None
+
+        stem = "paged_decode_f16_d128" if d == 128 else "paged_decode_f16_d64"
+        ok = rt.launch(stem, b * hq, 64, [
+            ("ptr", q.data_ptr(), 8),
+            ("ptr", k_cache.data_ptr(), 8),
+            ("ptr", v_cache.data_ptr(), 8),
+            ("ptr", out.data_ptr(), 8),
+            ("ptr", seq_lens.data_ptr(), 8),
+            ("ptr", ip32.data_ptr(), 8),
+            ("ptr", idx32.data_ptr(), 8),
+            ("i32", ps, 4),
+            ("i32", layout_is_hnd, 4),
+            ("i32", hq, 4),
+            ("i32", hkv, 4),
+            ("f32", scale_f, 4),
+        ], q.data_ptr(), torch)
+        return out if ok else None
+    except Exception:
+        return None
+
+
+def _try_gated_mul(stem, input_t, out):
+    try:
+        import torch
+        if input_t.dtype != torch.float16 or input_t.ndim < 1 or input_t.shape[-1] % 2 != 0:
+            return None
+        if input_t.requires_grad or not input_t.is_contiguous():
+            return None
+        cols = int(input_t.shape[-1]) // 2
+        if cols <= 0 or input_t.numel() == 0:
+            return None
+        rows = int(input_t.numel()) // (2 * cols)
+        out_shape = tuple(input_t.shape[:-1]) + (cols,)
+        if out is None:
+            out_t = torch.empty(out_shape, dtype=torch.float16, device=input_t.device)
+        else:
+            if out.dtype != torch.float16 or tuple(out.shape) != out_shape or not out.is_contiguous():
+                return None
+            out_t = out
+        rt = _rt()
+        if rt is None:
+            return None
+        ok = rt.launch(stem, rows, 64, [
+            ("ptr", input_t.data_ptr(), 8),
+            ("ptr", out_t.data_ptr(), 8),
+            ("i32", cols, 4),
+            ("i32", 2 * cols, 4),
+        ], input_t.data_ptr(), torch)
+        return out_t if ok else None
+    except Exception:
+        return None
+
+
+def try_silu_and_mul(input_t, out=None):
+    return _try_gated_mul("silu_and_mul_f16", input_t, out)
+
+
+def try_gelu_and_mul(input_t, out=None):
+    return _try_gated_mul("gelu_and_mul_f16", input_t, out)

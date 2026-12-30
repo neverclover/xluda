@@ -755,19 +755,87 @@ def run_outer(argv: List[str]) -> int:
     print(f"  zero_config : CUDA_A770_COMPUTE_CAP in env = {'CUDA_A770_COMPUTE_CAP' in env}")
 
     t0 = time.perf_counter()
-    proc = subprocess.run(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=args.timeout,
-    )
+    timed_out = False
+    timeout_err = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=args.timeout,
+        )
+        rc_proc = proc.returncode
+        out_s = proc.stdout or ""
+        err_s = proc.stderr or ""
+    except subprocess.TimeoutExpired as e:
+        timed_out = True
+        timeout_err = str(e)
+        rc_proc = -1
+        out_s = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, (bytes, bytearray)) else (e.stdout or "")
+        err_s = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, (bytes, bytearray)) else (e.stderr or "")
     wall_s = round(time.perf_counter() - t0, 3)
-    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    combined = out_s + ("\n" + err_s if err_s else "")
+    log_path = out_dir / "blender_console.log"
+    try:
+        log_path.write_text(combined, encoding="utf-8")
+    except OSError:
+        pass
+
+    if timed_out:
+        checks = {
+            "exit_0": False,
+            "zero_config_no_env": False,
+            "cuda_a770_detected": False,
+            "cuTexObjectCreate_invoked": False,
+            "rgb_channels_differ": False,
+            "non_black_100pct": False,
+            "mae_under_3_of_255": False,
+            "psnr_ge_32db": False,
+            "texture_sampled_on_floor": False,
+        }
+        report = {
+            "scenario": "scen_blender_studio",
+            "status": "FAIL",
+            "rc": rc_proc,
+            "wall_seconds": wall_s,
+            "bin_dir": str(bin_dir),
+            "out_dir": str(out_dir),
+            "zero_config": {
+                "CUDA_A770_COMPUTE_CAP_in_env": None,
+                "CUDA_A770_PTX_TARGET_SM_in_env": None,
+                "auto_profile_compute_cap": None,
+                "nvcuda_loaded_path": None,
+            },
+            "blender": {
+                "version": None,
+                "devices": [],
+                "cuTexObjectCreate_calls": 0,
+                "cuArrayCreate_calls": 0,
+                "gpu_render_seconds": None,
+                "cpu_render_seconds": None,
+                "tex_png_path": str(out_dir / "studio_checker_64x64.png"),
+                "gpu_png_path": str(gpu_png),
+                "cpu_png_path": str(cpu_png),
+                "error": f"Blender subprocess timed out after {args.timeout}s ({timeout_err}); console log: {log_path}",
+            },
+            "metrics": {},
+            "checks": checks,
+            "blender_log_tail": "\n".join(combined.splitlines()[-60:]),
+        }
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"  rc=timeout | wall={wall_s:.2f}s | console_log={log_path}")
+        for k, ok in checks.items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {k}")
+        print(f"  [ERROR] {report['blender']['error']}")
+        print(f"  report_json : {json_path}")
+        print("=== STUDIO_RESULT: FAIL ===")
+        return 1
 
     inner: Dict[str, Any] = {}
     for line in combined.splitlines():
@@ -777,7 +845,7 @@ def run_outer(argv: List[str]) -> int:
     checks: Dict[str, bool] = {}
     metrics: Dict[str, Any] = {}
 
-    checks["exit_0"] = (proc.returncode == 0) and bool(inner) and not inner.get("error")
+    checks["exit_0"] = (rc_proc == 0) and bool(inner) and not inner.get("error")
     checks["zero_config_no_env"] = (
         inner.get("compute_cap_env_in_blender") is None
         and inner.get("ptx_target_sm_env_in_blender") is None
@@ -810,7 +878,7 @@ def run_outer(argv: List[str]) -> int:
     report = {
         "scenario": "scen_blender_studio",
         "status": "PASS" if all_passed else "FAIL",
-        "rc": proc.returncode,
+        "rc": rc_proc,
         "wall_seconds": wall_s,
         "bin_dir": str(bin_dir),
         "out_dir": str(out_dir),
@@ -842,7 +910,7 @@ def run_outer(argv: List[str]) -> int:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    print(f"  blender_ver : {inner.get('blender_version')} | rc={proc.returncode} | wall={wall_s:.2f}s")
+    print(f"  blender_ver : {inner.get('blender_version')} | rc={rc_proc} | wall={wall_s:.2f}s")
     print(f"  auto_cap    : {inner.get('nvcuda_auto_compute_cap')} (loaded: {inner.get('nvcuda_loaded_path')})")
     print(f"  tex_objects : cuTexObjectCreate={tex_created_delta} | cuArrayCreate={inner.get('array_create_count_after_gpu', 0)}")
     print(f"  render_time : GPU={inner.get('gpu_render_seconds')}s | CPU={inner.get('cpu_render_seconds')}s")
