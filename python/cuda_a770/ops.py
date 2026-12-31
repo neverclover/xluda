@@ -27,6 +27,10 @@ one dispatcher call. Import the module once before eager or compiled use::
 * softmax computes softmax along dim (ESIMD fast path on last dim for FP16/BF16).
 * linear computes x @ weight.T for x [..., K] and weight [M, K]. ESIMD GEMV
   fast path handles contiguous inference input with batch rows 1..4 and K % 8 == 0.
+* Fast dispatch: rmsnorm/layernorm/softmax/linear try FastDispatch first (when
+  CUDA_A770_OPS_FAST_DISPATCH is not '0', read once per process), then fall
+  back to the original esimd_l0 try_* whitelist wrapper, then the PyTorch
+  reference formula. Switch FastDispatch off by setting it to '0' before import.
 * paged_decode runs single-token paged KV decode for q [B, H_q, D] and CSR page
   metadata (indptr, indices, last_page_len). scale <= 0 means 1/sqrt(D).
   Caches and metadata tensors are never mutated.
@@ -41,6 +45,8 @@ for the Inductor probe. The suite checks eager and compiled cache writes,
 multi-page appends, repeated decoding and fake layouts.
 """
 
+import os
+import threading
 from typing import Optional
 
 import torch
@@ -48,6 +54,27 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .shims import esimd_l0, flashinfer_shim
+
+_FD_LOCK = threading.Lock()
+_FAST_DISPATCH = None
+_FAST_DISPATCH_TRIED = False
+_OPS_FD_ENABLED = os.environ.get("CUDA_A770_OPS_FAST_DISPATCH", "1") != "0"
+
+
+def _get_fast_dispatch():
+    global _FAST_DISPATCH, _FAST_DISPATCH_TRIED
+    if _FAST_DISPATCH_TRIED:
+        return _FAST_DISPATCH
+    with _FD_LOCK:
+        if _FAST_DISPATCH_TRIED:
+            return _FAST_DISPATCH
+        try:
+            from .shims import esimd_fastpath_lab
+            _FAST_DISPATCH = esimd_fastpath_lab.FastDispatch(esimd_l0)
+        except Exception:
+            _FAST_DISPATCH = None
+        _FAST_DISPATCH_TRIED = True
+    return _FAST_DISPATCH
 
 
 @torch.library.custom_op("xluda::swiglu", mutates_args=[])
@@ -74,6 +101,12 @@ def rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:
     if weight.shape != x.shape[-1:] or x.ndim == 0:
         raise ValueError("rmsnorm expects one weight per column")
     if x.device.type == "xpu" and weight.device == x.device:
+        if _OPS_FD_ENABLED:
+            fd = _get_fast_dispatch()
+            if fd is not None:
+                out = fd.rmsnorm(x, weight, eps)
+                if out is not None:
+                    return out
         out = esimd_l0.try_rmsnorm(x, weight, eps)
         if out is not None:
             return out
@@ -197,6 +230,12 @@ def layernorm(
         if p is not None and (tuple(p.shape) != (cols,) or p.device != x.device):
             raise ValueError(f"layernorm {name} must have shape ({cols},) on the input device")
     if x.device.type == "xpu":
+        if _OPS_FD_ENABLED:
+            fd = _get_fast_dispatch()
+            if fd is not None:
+                out = fd.layernorm(x, weight, bias, eps)
+                if out is not None:
+                    return out
         out = esimd_l0.try_layernorm(x, weight, bias, eps)
         if out is not None:
             return out
@@ -230,6 +269,12 @@ def softmax(x: Tensor, dim: int = -1) -> Tensor:
     if not (-nd <= dim < nd):
         raise IndexError(f"dim {dim} out of range for {nd}D tensor")
     if x.device.type == "xpu":
+        if _OPS_FD_ENABLED:
+            fd = _get_fast_dispatch()
+            if fd is not None:
+                out = fd.softmax(x, dim)
+                if out is not None:
+                    return out
         out = esimd_l0.try_softmax(x, dim)
         if out is not None:
             return out
@@ -246,6 +291,12 @@ def linear(x: Tensor, weight: Tensor) -> Tensor:
     if x.ndim == 0 or weight.ndim != 2 or int(x.shape[-1]) != int(weight.shape[1]):
         raise ValueError("linear expects x [..., K] and weight [M, K] with matching K")
     if x.device.type == "xpu" and weight.device == x.device:
+        if _OPS_FD_ENABLED:
+            fd = _get_fast_dispatch()
+            if fd is not None:
+                out = fd.linear(x, weight)
+                if out is not None:
+                    return out
         out = esimd_l0.try_gemv(weight, x)
         if out is not None:
             return out

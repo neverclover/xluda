@@ -423,6 +423,56 @@ class TestXludaCustomOps(unittest.TestCase):
         got = compiled(x, w, b, wl)
         self._check(got, expected, exact=True)
 
+    def test_fast_dispatch_toggle_parity(self):
+        saved = ops._OPS_FD_ENABLED
+        try:
+            x = self._input((4, 512), torch.bfloat16)
+            w = self._input((512,), torch.bfloat16)
+            b = self._input((512,), torch.bfloat16)
+            xs = self._input((8, 256), torch.float16)
+            xg = self._input((1, 256), torch.float16)
+            wg = self._input((512, 256), torch.float16) * 0.05
+            for enabled in (True, False):
+                ops._OPS_FD_ENABLED = enabled
+                ln = torch.ops.xluda.layernorm(x, w, b, 1e-5)
+                sm = torch.ops.xluda.softmax(xs, -1)
+                lin = torch.ops.xluda.linear(xg, wg)
+                rm = torch.ops.xluda.rmsnorm(x.to(torch.float16), w.to(torch.float16), 1e-6)
+                torch.testing.assert_close(ln.float(), torch.nn.functional.layer_norm(x.float(), (512,), w.float(), b.float(), 1e-5), rtol=0, atol=4e-2)
+                torch.testing.assert_close(sm.float(), torch.nn.functional.softmax(xs.float(), -1), rtol=0, atol=3e-3)
+                torch.testing.assert_close(lin.float(), torch.nn.functional.linear(xg.float(), wg.float()), rtol=2e-2, atol=2e-2)
+                rm_ref = (x.to(torch.float16).float() * torch.rsqrt(x.to(torch.float16).float().square().mean(-1, keepdim=True) + 1e-6) * w.to(torch.float16).float()).to(torch.float16)
+                torch.testing.assert_close(rm.float(), rm_ref.float(), rtol=0, atol=3e-3)
+            if self.device == "xpu":
+                ops._OPS_FD_ENABLED = True
+                self.assertIsNotNone(ops._get_fast_dispatch())
+                before = esimd_l0.get_stats()["launches_native_total"]
+                torch.ops.xluda.layernorm(x, w, b, 1e-5)
+                torch.xpu.synchronize()
+                self.assertGreater(esimd_l0.get_stats()["launches_native_total"], before)
+        finally:
+            ops._OPS_FD_ENABLED = saved
+
+    def test_fast_dispatch_nonwhitelist_fallback_still_exact(self):
+        saved = ops._OPS_FD_ENABLED
+        ops._OPS_FD_ENABLED = True
+        try:
+            # Non-contiguous LN -> FastDispatch declines, must still hit fallback and be correct.
+            x_nc = self._input((64, 32), torch.float16).t()
+            self.assertFalse(x_nc.is_contiguous())
+            got = torch.ops.xluda.layernorm(x_nc, None, None, 1e-5)
+            ref = torch.nn.functional.layer_norm(x_nc.float(), (x_nc.shape[-1],), None, None, 1e-5)
+            torch.testing.assert_close(got.float(), ref, rtol=0, atol=2e-2)
+            # col%8 != 0 LN -> declines fast & try paths, FP32 formula runs.
+            xc = self._input((3, 100), torch.bfloat16)
+            got_c = torch.ops.xluda.layernorm(xc, None, None, 1e-5)
+            torch.testing.assert_close(got_c.float(), torch.nn.functional.layer_norm(xc.float(), (100,), None, None, 1e-5), rtol=0, atol=4e-2)
+            # Non-last-dim softmax -> fallback softmax along dim=0.
+            s0 = torch.ops.xluda.softmax(xs0 := self._input((16, 32), torch.bfloat16), 0)
+            torch.testing.assert_close(s0.float(), torch.nn.functional.softmax(xs0.float(), dim=0), rtol=0, atol=1.5e-2)
+        finally:
+            ops._OPS_FD_ENABLED = saved
+
     def test_kv_ten_tokens_padded_cache(self):
         # Positions 3..12 span four logical pages. Include the unused 16 columns
         # of every head in the comparison to catch incorrect cache strides.
