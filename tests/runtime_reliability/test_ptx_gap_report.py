@@ -419,5 +419,48 @@ class PtxBoundaryTests(unittest.TestCase):
         self.assertLess(elapsed, 3.0)
 
 
+class CalibratedSourceAlignedBucketTests(unittest.TestCase):
+    def test_verified_supported_forms_land_in_supported_basic(self):
+        import importlib.util as iu
+        spec = iu.spec_from_file_location("ptx_gap_mod_cal", Path(__file__).resolve().parents[2] / "tools" / "ptx_gap_report.py")
+        mod = iu.module_from_spec(spec)
+        import sys as _s
+        _s.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        tab = mod._prefix_table(None)
+        supported_examples = [
+            "sqrt.approx.ftz.f32", "sqrt.rn.f32", "ex2.approx.ftz.f32", "rsqrt.approx.ftz.f32",
+            "rcp.approx.ftz.f32", "lg2.approx.ftz.f32", "sin.approx.ftz.f32", "cos.approx.ftz.f32",
+            "tanh.approx.f32", "shf.l.wrap.b32", "shf.r.clamp.b32", "brev.b32", "brev.b64",
+            "bfi.b32", "bfi.b64", "popc.b32", "popc.b64", "clz.b32", "clz.b64",
+            "bfe.u32", "bfe.s32", "prmt.b32", "cvta.global.u64", "cvta.local.u64",
+            "cvta.to.global.u64", "cvta.to.local.u64", "cvta.to.shared.u64",
+            "atom.global.add.f32", "atom.global.add.u32", "red.global.add.f32",
+            "ldmatrix.sync.aligned.m8n8.x4.b16", "ldmatrix.sync.aligned.m8n8.x4.trans.b16",
+            "cp.async.cg.shared.global.L2::64B", "cp.async.ca.shared.global", "cp.async.commit_group",
+            "cp.async.wait_group", "cp.async.wait_all",
+        ]
+        for op in supported_examples:
+            with self.subTest(op=op):
+                self.assertEqual(mod._bucket(op, tab), "supported_basic")
+
+    def test_restricted_or_unverified_forms_stay_review_or_dangerous(self):
+        import importlib.util as iu
+        spec = iu.spec_from_file_location("ptx_gap_mod_cal2", Path(__file__).resolve().parents[2] / "tools" / "ptx_gap_report.py")
+        mod = iu.module_from_spec(spec)
+        import sys as _s
+        _s.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        tab = mod._prefix_table(None)
+        for op in (
+            "cvta.to.shared::cluster.u64", "cvta.shared::cluster.u64", "bfe.u64", "bfind.b32",
+            "atom.shared.sub.f16", "atom.global.exch.b32.extra", "ldmatrix.sync.aligned.m16n8.x4.b16",
+            "call.uni", "trap", "cp.async", "cp.async.bulk_extra", "cp.async.commit_group_extra",
+        ):
+            with self.subTest(op=op):
+                self.assertEqual(mod._bucket(op, tab), "review_needed")
+        self.assertEqual(mod._bucket("cp.async.bulk.tensor.shared.global", tab), "unsupported_dangerous")
+
+
 if __name__ == "__main__":
     unittest.main()

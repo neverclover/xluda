@@ -543,5 +543,120 @@ class PolicyBoundaryTests(unittest.TestCase):
                 policy.load_policy(path)
 
 
+class MeasuredCostModelBuilderTests(unittest.TestCase):
+    def _synth_calibration(self):
+        def branch(ex2_a, ex2_b, rp_a, rp_b, fresh_a, fresh_b, reset_a, reset_b, single_us):
+            pts = {}
+            for x in (1, 8, 16, 32):
+                pts[str(x)] = {
+                    "ex2_batch_host_us": ex2_a + ex2_b * x,
+                    "replay_run_host_us": rp_a + rp_b * x,
+                    "fresh_create_plus_record_close_us": fresh_a + fresh_b * x,
+                    "warm_reset_record_close_us": reset_a + reset_b * x,
+                }
+            return {"points": pts, "single_launch_host_us": single_us}
+
+        return {
+            "immediate": branch(5.0, 27.5, 10.0, 0.4, 50.0, 35.0, 20.0, 22.0, 40.84),
+            "queue": branch(8.0, 42.0, 100.0, 2.5, 400.0, 300.0, 250.0, 120.0, 55.12),
+        }
+
+    def test_fit_line_recovers_exact_linear_parameters(self):
+        intercept, slope = policy._fit_line([1.0, 2.0, 4.0, 10.0], [3.25 + 2.5 * x for x in (1.0, 2.0, 4.0, 10.0)])
+        self.assertAlmostEqual(intercept, 3.25, places=12)
+        self.assertAlmostEqual(slope, 2.5, places=12)
+        with self.assertRaises(ValueError):
+            policy._fit_line([1.0], [2.0])
+        with self.assertRaises(ValueError):
+            policy._fit_line([1.0, 1.0], [2.0, 3.0])
+        with self.assertRaises(ValueError):
+            policy._fit_line([1.0, 2.0], [1.0])
+
+    def test_builder_exact_parameters_per_api_mode_and_branch(self):
+        cal = self._synth_calibration()
+        m_imm_ex2_fresh = policy.build_measured_cost_model(cal, is_immediate_stream=True, api="ex2", rebind_mode="fresh", python_wrapper_us=12.0)
+        self.assertAlmostEqual(m_imm_ex2_fresh.direct_launch_host_us, 27.5, places=6)
+        self.assertAlmostEqual(m_imm_ex2_fresh.wrapper_overhead_us, 12.0, places=6)
+        self.assertAlmostEqual(m_imm_ex2_fresh.cl_replay_host_us, 10.0 + 0.4 * ((1 + 8 + 16 + 32) / 4.0), places=6)
+        self.assertAlmostEqual(m_imm_ex2_fresh.cl_create_overhead_us, 50.0, places=6)
+        self.assertAlmostEqual(m_imm_ex2_fresh.rerecord_per_node_us, 35.0, places=6)
+        self.assertEqual(m_imm_ex2_fresh.prod_flush_us, 0.0)
+        self.assertEqual(m_imm_ex2_fresh.non_imm_queue_extra_us, 0.0)
+
+        m_imm_launch_reset = policy.build_measured_cost_model(cal, is_immediate_stream=True, api="launch", rebind_mode="reset")
+        self.assertAlmostEqual(m_imm_launch_reset.direct_launch_host_us, 40.84, places=6)
+        self.assertAlmostEqual(m_imm_launch_reset.cl_create_overhead_us, 20.0, places=6)
+        self.assertAlmostEqual(m_imm_launch_reset.rerecord_per_node_us, 22.0, places=6)
+
+        m_q = policy.build_measured_cost_model(cal, is_immediate_stream=False, api="ex2", rebind_mode="fresh")
+        self.assertAlmostEqual(m_q.direct_launch_host_us, 42.0, places=6)
+        self.assertAlmostEqual(m_q.cl_replay_host_us, 100.0 + 2.5 * ((1 + 8 + 16 + 32) / 4.0), places=6)
+        self.assertAlmostEqual(m_q.rerecord_per_node_us, 300.0, places=6)
+
+        for m in (m_imm_ex2_fresh, m_imm_launch_reset, m_q):
+            self.assertEqual(policy.validate_policy_dict(m.to_dict()), [])
+            self.assertEqual(policy.CostModel.from_dict(m.to_dict()), m)
+
+    def test_builder_choose_dispatch_matches_independent_closed_form(self):
+        cal = self._synth_calibration()
+        model = policy.build_measured_cost_model(cal, is_immediate_stream=True, api="ex2", rebind_mode="fresh")
+        w = WorkloadSignature(16, replays_per_recording=50, avg_gpu_kernel_us=2.0)
+        got = policy.choose_dispatch(w, model=model, prefer_torch_when_faster=False)
+        # Batch replay host = mean of synth rp values = 15.7; CL per node = (15.7/16) + (50 + 16*35)/(16*50)
+        self.assertEqual(got.mode, "command_list_replay")
+        expected_host = ((10.0 + 0.4 * ((1 + 8 + 16 + 32) / 4.0)) / 16.0) + (50.0 + 16.0 * 35.0) / (16.0 * 50.0)
+        self.assertAlmostEqual(got.est_host_us_per_call, expected_host, delta=1e-5)
+        self.assertAlmostEqual(got.est_e2e_us_per_call, max(expected_host, 2.0), delta=1e-5)
+
+    def test_embedded_measured_cost_model_schema_roundtrip_and_no_double_prod(self):
+        for imm in (True, False):
+            for api in ("ex2", "launch"):
+                m = policy.measured_cost_model(is_immediate_stream=imm, api=api)
+                self.assertEqual(policy.validate_policy_dict(m.to_dict()), [])
+                self.assertEqual(policy.CostModel.from_dict(m.to_dict()), m)
+                self.assertEqual(m.prod_flush_us, 0.0)
+                self.assertEqual(m.non_imm_queue_extra_us, 0.0)
+                self.assertGreater(m.direct_launch_host_us, 0.0)
+                self.assertGreater(m.cl_replay_host_us, 0.0)
+                self.assertGreater(m.rerecord_per_node_us, 0.0)
+
+    def test_embedded_measured_model_captures_stream_cost_asymmetry(self):
+        imm = policy.measured_cost_model(is_immediate_stream=True)
+        q = policy.measured_cost_model(is_immediate_stream=False)
+        # Measured non-immediate batch replay submission and recording cost far exceed immediate.
+        self.assertGreater(q.cl_replay_host_us, 2.5 * imm.cl_replay_host_us)
+        self.assertGreater(q.rerecord_per_node_us, 3.0 * imm.rerecord_per_node_us)
+
+    def test_embedded_measured_model_high_reuse_static_chain_selects_replay(self):
+        for imm in (True, False):
+            model = policy.measured_cost_model(is_immediate_stream=imm)
+            w = WorkloadSignature(32, replays_per_recording=200, is_immediate_stream=imm, avg_gpu_kernel_us=5.0)
+            got = policy.choose_dispatch(w, model=model, prefer_torch_when_faster=False)
+            self.assertEqual(got.mode, "command_list_replay")
+            # At 200 replays amortized recording cost per node is tiny relative to 32 direct launches
+            self.assertLess(got.est_host_us_per_call, model.direct_launch_host_us)
+
+    def test_builder_rejects_invalid_options_and_bad_calibration(self):
+        cal = self._synth_calibration()
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(cal, api="bogus")
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(cal, rebind_mode="bogus")
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(cal, python_wrapper_us=-1)
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(cal, python_wrapper_us=float("nan"))
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model({"immediate": {"points": {"1": cal["immediate"]["points"]["1"]}}})
+        broken = self._synth_calibration()
+        broken["queue"]["points"]["8"]["replay_run_host_us"] = float("nan")
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(broken, is_immediate_stream=False)
+        no_single = self._synth_calibration()
+        del no_single["immediate"]["single_launch_host_us"]
+        with self.assertRaises(ValueError):
+            policy.build_measured_cost_model(no_single, api="launch")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,19 @@ emulation and dp4a is conservatively partial because its helper paths depend
 on operand types. Unlisted instructions go to review_needed. A whitelist hit
 alone does not prove that a particular instruction form can run.
 
+Static review_needed deliberately retains forms whose support depends on op/type
+or shape details even though ptx_to_ocl.cpp has partial handlers: atom/red outside
+global add f32/u32 (per op+type matrix, e.g. f16 non-add rejected at compile time),
+bfe 64-bit variants (ptx_to_ocl bfe lowers via 32-bit helpers, so only bfe.u32 and
+bfe.s32 are whitelisted), non-m8n8 ldmatrix lookalikes (m8n8 is real subgroup-
+shuffle + SLM lowering via a770_ldmatrix_m8n8, lines 774-798), and call/call.uni
+(call handler emits direct C call but only binds first return operand and does
+not reject indirect target symbols). Also note an audited semantic gap: ptx_to_ocl
+currently lowers trap to early return (line 2910); trap stays in review_needed so
+audits surface it until trap-to-error propagation is implemented. Non-cluster
+cvta/cvta.to prefixes are basic while shared::cluster has no matching dot-boundary
+key and falls into review_needed.
+
 Pass e.g. policy={"supported_basic": ["mov", "custom"]} to replace a bucket's
 prefixes. Omitted buckets keep their defaults. Explicit prefixes win identical
 default prefixes, then the last bucket in DEFAULT_POLICY wins ties.
@@ -57,6 +70,18 @@ DEFAULT_SUPPORTED_PREFIXES = (
     "cnot", "cvt", "ld", "st", "ldu", "prefetch", "prefetchu", "bar.sync",
     "bar.warp.sync", "barrier.sync", "bra", "ret", "exit", "nop", "membar",
     "fence", "shfl", "shfl.sync",
+    # Verified against src/ptx/ptx_to_ocl.cpp handlers (2027-01-01 audit):
+    # math builtins f32/f64 (lines 3762-3800), shf b32 (3876), bit ops with 32/64 support (3887-3924),
+    # non-cluster cvta.to prefixes, and exact cp.async non-bulk forms (2975-3003).
+    "ex2", "lg2", "sin", "cos", "tanh", "rcp", "rsqrt", "sqrt",
+    "shf", "brev", "bfi", "popc", "clz", "bfe.u32", "bfe.s32", "prmt",
+    "cvta.to.global", "cvta.to.local", "cvta.to.shared",
+    "cvta.global", "cvta.local", "cvta.shared",
+    "cp.async.cg.shared.global", "cp.async.ca.shared.global",
+    "cp.async.commit_group", "cp.async.wait_group", "cp.async.wait_all",
+    "atom.global.add.f32", "atom.global.add.u32",
+    "red.global.add.f32", "red.global.add.u32",
+    "ldmatrix.sync.aligned.m8n8",
 )
 DEFAULT_PARTIAL_PREFIXES = ("mma.sync", "dp4a")
 DEFAULT_REVIEW_PREFIXES = ("mma", "atom", "red", "cp.async", "vote", "redux")

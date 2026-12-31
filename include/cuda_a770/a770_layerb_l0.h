@@ -90,6 +90,44 @@ A770_LB_API uint64_t a770_lb_kernel_properties(a770_lb_kernel_t kernel, uint32_t
  */
 A770_LB_API int a770_lb_launch(void* sycl_queue_ptr, a770_lb_kernel_t kernel, uint32_t gx);
 
+/*
+ * Additive fast-launch and pre-recorded command-list replay API (backward compatible ABI).
+ */
+#define A770_LB_EX2_SKIP_PROD 2u
+
+/*
+ * Single launch using zeCommandListAppendLaunchKernelWithArguments (binds group size
+ * and all pre-staged argument pointers in one L0 call).
+ * flags = 0 (default) flushes sycl::queue::ext_oneapi_prod for SYCL/torch stream order.
+ * flags = A770_LB_EX2_SKIP_PROD omits prod; for isolated benchmarks only after sync.
+ */
+A770_LB_API int a770_lb_launch_ex2(void* sycl_queue_ptr, a770_lb_kernel_t kernel, uint32_t gx, uint32_t flags);
+
+/*
+ * Pre-recorded regular command-list replay on one specific stream/queue.
+ *
+ * Sequence: a770_lb_replay_create(qptr, anchor_kernel, &handle), then
+ * a770_lb_replay_append(handle, kernel, gx) for each node (argument values are read
+ * from each kernel's staged storage at append time), then a770_lb_replay_close(handle).
+ * After close, call a770_lb_replay_run(handle, qptr) on the SAME stream handle and ze_ctx.
+ *
+ * Argument values (including pointers) are baked into recorded lists; call
+ * a770_lb_replay_reset(handle) before appending changed arguments. Replay objects
+ * pin recorded kernel objects internally and drain GPU work in reset/destroy.
+ *
+ * Return codes for all functions: 0 on success, negative error on failure with
+ * a770_lb_get_last_error() set. a770_lb_replay_run may additionally return +1 to
+ * indicate execution via the synchronous queue fallback path (still a valid run).
+ * a770_lb_replay_destroy drains outstanding work before freeing command lists.
+ */
+A770_LB_API int a770_lb_replay_create(void* sycl_queue_ptr, a770_lb_kernel_t anchor, void** out_handle);
+A770_LB_API int a770_lb_replay_append(void* handle, a770_lb_kernel_t kernel, uint32_t gx);
+A770_LB_API int a770_lb_replay_close(void* handle);
+A770_LB_API int a770_lb_replay_run(void* handle, void* sycl_queue_ptr);
+A770_LB_API int a770_lb_replay_reset(void* handle);
+A770_LB_API int a770_lb_replay_stats(void* handle, uint64_t* out_nodes, uint64_t* out_runs, int* out_last_status);
+A770_LB_API int a770_lb_replay_destroy(void* handle);
+
 A770_LB_API void a770_lb_get_stats(a770_lb_stats_t* out_stats);
 
 #ifdef __cplusplus

@@ -24,6 +24,10 @@ Run all CPU tests from the repository root with
 
 Append -k PolicyBoundaryTests to run the cost sweeps and schema stress tests alone.
 
+For hardware-measured defaults instead of rough analytical estimates, call
+measured_cost_model(is_immediate_stream=..., api='ex2', rebind_mode='reset') which is
+calibrated from embedded 2027-01-01 A770 measurements via build_measured_cost_model.
+
 Scope and calibration
 ---------------------
 Track 2 keeps native torch operators where they win. Windows A770 lacks full
@@ -411,6 +415,203 @@ def load_policy(path: str | Path) -> dict:
     except RecursionError as exc:
         raise ValueError("policy JSON exceeds the decoder nesting limit") from exc
     return CostModel.from_dict(data).to_dict()
+
+
+def _fit_line(xs: list[float], ys: list[float]) -> tuple[float, float]:
+    """Least-squares slope/intercept for y = intercept + slope * x.
+
+    Requires at least 2 distinct x values; exact arithmetic via Fraction is not
+    used here because outputs are calibration floats rounded to 6 decimals by
+    callers when serialized.
+    """
+    if len(xs) != len(ys) or len(xs) < 2:
+        raise ValueError("linear fit requires equal-length sequences of >=2 points")
+    n = float(len(xs))
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom <= 0.0:
+        raise ValueError("linear fit requires at least 2 distinct x coordinates")
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom
+    intercept = my - slope * mx
+    return float(intercept), float(slope)
+
+
+def build_measured_cost_model(
+    calibration: dict,
+    *,
+    is_immediate_stream: bool = True,
+    api: str = "ex2",
+    rebind_mode: str = "fresh",
+    python_wrapper_us: float = 0.0,
+) -> CostModel:
+    """Build a CostModel from raw A770 replay/launch timing measurements.
+
+    ``calibration`` layout per branch key ``"immediate"`` and ``"queue"``:
+      - ``points``: mapping node-count string (e.g. ``"16"``) to measured dict with
+        keys ``ex2_batch_host_us`` (batch host of N direct ex2 launches),
+        ``replay_run_host_us`` (batch host of one closed graph replay_run),
+        ``fresh_create_plus_record_close_us`` (create+append*N+close+destroy wall),
+        ``warm_reset_record_close_us`` (reset+append*N+close on one live handle);
+      - ``single_launch_host_us``: optional measured single a770_lb_launch host;
+      - optional ``torch_op_host_us`` and ``gpu_kernel_us_per_node`` overrides.
+
+    Mapping rules (avoid double counting; prod is already inside measured host):
+      - ``prod_flush_us = 0`` and ``non_imm_queue_extra_us = 0`` because measured
+        direct and replay host timings already include queue lookup / prod / fence;
+      - ``cl_replay_host_us`` = mean measured batch ``replay_run_host_us`` across the
+        calibration node-count points (in CostModel it is divided by N once per chain;
+        mean is used rather than a fitted intercept because measured per-batch submit
+        host scales with command-buffer size on non-immediate queues);
+      - re-record ``(cl_create_overhead_us, rerecord_per_node_us)`` = fitted intercept
+        and per-node slope of fresh create+record+close+destroy when
+        ``rebind_mode == "fresh"`` (matches l0_replay fresh-handle swap), or warm
+        reset+record+close when ``rebind_mode == "reset"``;
+      - ``direct_launch_host_us`` = fitted marginal per-node slope of direct ex2
+        batch host for ``api == "ex2"``, or ``single_launch_host_us`` for
+        ``api == "launch"``;
+      - ``wrapper_overhead_us = python_wrapper_us`` (caller sets 0 for staged C++,
+        or measured Python wrapper overhead if wrapping per node in Python).
+    Graph replay/instantiate costs keep default estimates unless overridden by
+    caller because executable graph capture was not timed in this calibration.
+    """
+    if api not in ("ex2", "launch"):
+        raise ValueError(f"api must be 'ex2' or 'launch', got {api!r}")
+    if rebind_mode not in ("fresh", "reset"):
+        raise ValueError(f"rebind_mode must be 'fresh' or 'reset', got {rebind_mode!r}")
+    if not _valid_cost(python_wrapper_us):
+        raise ValueError("python_wrapper_us must be a nonnegative finite number")
+    branch_key = "immediate" if is_immediate_stream else "queue"
+    try:
+        branch = calibration[branch_key]
+        pts = branch["points"]
+        xs_int = sorted(int(k) for k in pts.keys())
+        xs = [float(x) for x in xs_int]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"invalid calibration branch {branch_key!r}") from exc
+
+    def col(metric: str) -> list[float]:
+        try:
+            vals = [float(pts[str(x)][metric]) for x in xs_int]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"missing measured metric {metric!r} in branch {branch_key!r}") from exc
+        if any(not _valid_cost(v) for v in vals):
+            raise ValueError(f"non-finite or negative measured values for {metric!r}")
+        return vals
+
+    ex2_slope = max(0.0, _fit_line(xs, col("ex2_batch_host_us"))[1])
+    if api == "ex2":
+        direct_per_node = ex2_slope
+    else:
+        try:
+            direct_per_node = float(branch["single_launch_host_us"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("calibration branch missing single_launch_host_us for api='launch'") from exc
+        if not _valid_cost(direct_per_node):
+            raise ValueError("single_launch_host_us must be a nonnegative finite number")
+
+    run_vals = col("replay_run_host_us")
+    replay_batch_mean = sum(run_vals) / len(run_vals)
+    metric = "fresh_create_plus_record_close_us" if rebind_mode == "fresh" else "warm_reset_record_close_us"
+    rec_intercept, rec_slope = _fit_line(xs, col(metric))
+
+    torch_host = float(branch.get("torch_op_host_us", 70.0))
+    gpu_default = float(branch.get("gpu_kernel_us_per_node", 8.0))
+    return CostModel(
+        direct_launch_host_us=round(direct_per_node, 6),
+        wrapper_overhead_us=float(python_wrapper_us),
+        prod_flush_us=0.0,
+        cl_replay_host_us=round(replay_batch_mean, 6),
+        rerecord_per_node_us=round(max(0.0, rec_slope), 6),
+        graph_replay_host_us=12.0,
+        graph_instantiate_us=800.0,
+        torch_op_host_us=round(torch_host, 6),
+        gpu_kernel_us_per_node=round(gpu_default, 6),
+        cl_create_overhead_us=round(max(0.0, rec_intercept), 6),
+        non_imm_queue_extra_us=0.0,
+    )
+
+
+# Raw A770 + Xeon D-1581 calibration points measured on 2027-01-01 from rebuilt
+# layerb_l0.dll (UR_L0_USE_IMMEDIATE_COMMANDLISTS=1 / 0 subprocesses, 11 batches with
+# trimmed mean dropping max/min batch, inner batch loops; see runs/replay_calibration_*).
+# single_launch_host_us values come from independent a770_lb_launch immediate/queue
+# staged C++ host timings (40.84 us / 55.12 us).
+_MEASURED_CALIBRATION_V1 = {'immediate': {'points': {'1': {'ex2_batch_host_us': 21.845,
+                                'ex2_batch_e2e_us': 22.178,
+                                'fresh_create_plus_record_close_us': 3312.06,
+                                'warm_reset_record_close_us': 12.714,
+                                'replay_run_host_us': 19.907,
+                                'replay_e2e_us': 20.229},
+                          '8': {'ex2_batch_host_us': 180.441,
+                                'ex2_batch_e2e_us': 181.091,
+                                'fresh_create_plus_record_close_us': 83.92,
+                                'warm_reset_record_close_us': 64.718,
+                                'replay_run_host_us': 16.262,
+                                'replay_e2e_us': 16.574},
+                          '16': {'ex2_batch_host_us': 420.346,
+                                 'ex2_batch_e2e_us': 421.026,
+                                 'fresh_create_plus_record_close_us': 145.835,
+                                 'warm_reset_record_close_us': 123.53,
+                                 'replay_run_host_us': 20.721,
+                                 'replay_e2e_us': 21.035},
+                          '32': {'ex2_batch_host_us': 805.373,
+                                 'ex2_batch_e2e_us': 806.51,
+                                 'fresh_create_plus_record_close_us': 269.71,
+                                 'warm_reset_record_close_us': 330.09,
+                                 'replay_run_host_us': 13.496,
+                                 'replay_e2e_us': 13.862}},
+               'single_launch_host_us': 40.84},
+ 'queue': {'points': {'1': {'ex2_batch_host_us': 41.748,
+                            'ex2_batch_e2e_us': 50.654,
+                            'fresh_create_plus_record_close_us': 262.575,
+                            'warm_reset_record_close_us': 114.906,
+                            'replay_run_host_us': 41.983,
+                            'replay_e2e_us': 52.227},
+                      '8': {'ex2_batch_host_us': 391.016,
+                            'ex2_batch_e2e_us': 399.627,
+                            'fresh_create_plus_record_close_us': 698.69,
+                            'warm_reset_record_close_us': 551.04,
+                            'replay_run_host_us': 46.793,
+                            'replay_e2e_us': 56.782},
+                      '16': {'ex2_batch_host_us': 780.374,
+                             'ex2_batch_e2e_us': 789.264,
+                             'fresh_create_plus_record_close_us': 1180.82,
+                             'warm_reset_record_close_us': 1040.146,
+                             'replay_run_host_us': 72.838,
+                             'replay_e2e_us': 87.503},
+                      '32': {'ex2_batch_host_us': 1657.281,
+                             'ex2_batch_e2e_us': 1661.936,
+                             'fresh_create_plus_record_close_us': 2177.305,
+                             'warm_reset_record_close_us': 2000.722,
+                             'replay_run_host_us': 133.524,
+                             'replay_e2e_us': 160.46}},
+           'single_launch_host_us': 55.12}}
+
+
+def measured_cost_model(
+    *,
+    is_immediate_stream: bool = True,
+    api: str = "ex2",
+    rebind_mode: str = "reset",
+    python_wrapper_us: float = 0.0,
+) -> CostModel:
+    """Return a hardware-calibrated CostModel from embedded measured A770 timings.
+
+    Defaults match the in-place replay_reset rebind used by l0_replay.L0ReplaySession
+    on the same stream. Use rebind_mode='fresh' to model fresh graph creation per
+    recording (note fresh graph allocation can include cold OS/driver first-use
+    costs), and python_wrapper_us to add per-node Python wrapper cost on top of
+    measured staged C++ direct launch host.
+    """
+    return build_measured_cost_model(
+        _MEASURED_CALIBRATION_V1,
+        is_immediate_stream=is_immediate_stream,
+        api=api,
+        rebind_mode=rebind_mode,
+        python_wrapper_us=python_wrapper_us,
+    )
+
 
 
 def main(argv: list[str] | None = None) -> int:
