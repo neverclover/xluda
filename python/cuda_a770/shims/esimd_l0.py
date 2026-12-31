@@ -47,7 +47,6 @@ _CUR_STREAM_FN = None
 # Pure-constant GPU inv_freq cache (keyed ONLY by scalar hyperparameters + device; bounded)
 _INV_FREQ_CACHE = {}
 _INV_FREQ_MAX = 64
-_INDPTR_ARANGE_CACHE = {}
 
 # Observability counters (guarded by _LOCK on update)
 _STAT = {
@@ -814,22 +813,6 @@ def try_sdpa_decode(q, k_cache, v_cache, seq_len: int, max_seq_len: int, scale=N
         return None
 
 
-def _get_cached_indptr_arange(torch_mod, dev, b: int):
-    key = (str(dev), int(b))
-    hit = _INDPTR_ARANGE_CACHE.get(key)
-    if hit is not None:
-        return hit
-    with _LOCK:
-        hit = _INDPTR_ARANGE_CACHE.get(key)
-        if hit is not None:
-            return hit
-        t = torch_mod.arange(0, b + 1, dtype=torch_mod.int32, device=dev).contiguous()
-        if len(_INDPTR_ARANGE_CACHE) >= 32:
-            _INDPTR_ARANGE_CACHE.clear()
-        _INDPTR_ARANGE_CACHE[key] = t
-        return t
-
-
 def try_paged_sdpa_decode(
     q,
     k_cache,
@@ -919,8 +902,7 @@ def try_paged_sdpa_decode(
             r_theta = 1e4 if rope_theta is None else float(rope_theta)
             if r_scale <= 0.0 or r_theta <= 0.0:
                 return None
-            pos_q = (seq_lens - 1).clamp(min=0).to(torch.int32).contiguous()
-            indptr_q = _get_cached_indptr_arange(torch, dev, b)
+            sl_ptr = int(seq_lens.data_ptr())
             inv_c = _get_cached_inv_freq(torch, dev, d // 2, r_theta, r_scale, False)
             q_rot = torch.empty_like(q)
             if q_rot.data_ptr() & 63:
@@ -929,9 +911,9 @@ def try_paged_sdpa_decode(
             q_ptr = int(q.data_ptr())
             ok_rope = _launch("rope_packed_f16", gx_rope, (
                 q_ptr, q_ptr, int(q_rot.data_ptr()), int(q_rot.data_ptr()),
-                int(indptr_q.data_ptr()), int(pos_q.data_ptr()), int(inv_c.data_ptr()),
+                sl_ptr, sl_ptr, int(inv_c.data_ptr()),
                 int(b), int(hq), int(0), int(d), int(d),
-                int(0), int(0), int(1), int(b),
+                int(0), int(0), int(3), int(b),
             ), q_ptr, torch)
             if not ok_rope:
                 return None

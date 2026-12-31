@@ -153,8 +153,8 @@
       "num_args": 4
     },
     "rope_packed_f16.zebin": {
-      "sha256": "e2441c44047356eae53c001715569152b954ecc0880a764d69fd8d6ca741728d",
-      "bytes": 24624,
+      "sha256": "56fc00388d16f273b3f491fc389f52618e85786a25dc61e17573b360f10903c5",
+      "bytes": 25072,
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS19RopePackedF16Kernel",
       "num_args": 16

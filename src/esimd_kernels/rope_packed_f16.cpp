@@ -58,26 +58,33 @@ struct RopePackedF16Kernel {
         sycl::half* out_row = dst + row_off;
 
         const int half_rot = d_rot / 2;
-        // Binary search largest b in [0, batch_size-1] with indptr[b] <= tok (handles empty batches).
-        int lo = 0;
-        int hi = batch_size - 1;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) >> 1;
-            if (indptr_ptr[mid] <= tok) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
+        float pos_f = 0.0f;
+        if (offsets_mode == 3) {
+            /* Decode rope: token index equals batch index; pos = max(seq_lens[tok] - 1, 0). */
+            const int sq = offsets_ptr[tok] - 1;
+            pos_f = (float)(sq > 0 ? sq : 0);
+        } else {
+            // Binary search largest b in [0, batch_size-1] with indptr[b] <= tok (handles empty batches).
+            int lo = 0;
+            int hi = batch_size - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) >> 1;
+                if (indptr_ptr[mid] <= tok) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
             }
+            const int b = lo;
+            const int start = indptr_ptr[b];
+            int off = offset_val;
+            if (offsets_mode == 1) {
+                off = offsets_ptr[b];
+            } else if (offsets_mode == 2) {
+                off = offsets_ptr[0];
+            }
+            pos_f = (float)(tok - start + off);
         }
-        const int b = lo;
-        const int start = indptr_ptr[b];
-        int off = offset_val;
-        if (offsets_mode == 1) {
-            off = offsets_ptr[b];
-        } else if (offsets_mode == 2) {
-            off = offsets_ptr[0];
-        }
-        const float pos_f = (float)(tok - start + off);
 
         constexpr es::properties kHalfProps{es::alignment<2>};
         constexpr int VL = 16;
