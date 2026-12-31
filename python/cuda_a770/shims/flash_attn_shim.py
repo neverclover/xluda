@@ -646,6 +646,30 @@ def flash_attn_with_kvcache(
     else:
         total_seqlens = seqlens_t
 
+    if (
+        block_table is not None
+        and sq == 1
+        and cache_leftpad is None
+        and alibi_slopes is None
+        and not return_softmax_lse
+        and (softcap is None or float(softcap) <= 0.0)
+        and (window_size is None or len(window_size) < 1 or window_size[0] is None or int(window_size[0]) < 0)
+        and q_eff.dtype == torch.float16
+        and k_cache.dtype == torch.float16
+        and v_cache.dtype == torch.float16
+        and q_eff.is_contiguous()
+        and not q_eff.requires_grad
+    ):
+        try:
+            from . import esimd_l0 as _esimd_l0
+            fa_out = _esimd_l0.try_flash_attn_kvcache_paged(
+                q_eff.squeeze(1), k_cache, v_cache, block_table, total_seqlens, int(k_cache.shape[1]), softmax_scale
+            )
+        except Exception:
+            fa_out = None
+        if fa_out is not None:
+            return fa_out.unsqueeze(1).contiguous()
+
     max_sk = int(total_seqlens.max().item()) if bsz > 0 else 0
     if max_sk <= 0:
         out_empty = q.new_zeros(q.shape)

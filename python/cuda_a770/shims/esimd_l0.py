@@ -47,6 +47,7 @@ _CUR_STREAM_FN = None
 # Pure-constant GPU inv_freq cache (keyed ONLY by scalar hyperparameters + device; bounded)
 _INV_FREQ_CACHE = {}
 _INV_FREQ_MAX = 64
+_BT_INDPTR_CACHE = {}
 
 # Observability counters (guarded by _LOCK on update)
 _STAT = {
@@ -1080,3 +1081,71 @@ def try_apply_llama31_rope(q, k, indptr, offsets, rotary_dim=None, interleave=Fa
         is_llama31=True, low_freq_factor=low_freq_factor, high_freq_factor=high_freq_factor,
         old_context_len=old_context_len,
     )
+
+
+def _get_cached_bt_indptr(torch_mod, dev, b: int, max_cols: int):
+    key = (str(dev), int(b), int(max_cols))
+    hit = _BT_INDPTR_CACHE.get(key)
+    if hit is not None:
+        return hit
+    with _LOCK:
+        hit = _BT_INDPTR_CACHE.get(key)
+        if hit is not None:
+            return hit
+        t = torch_mod.arange(0, (b + 1) * max_cols, max_cols, dtype=torch_mod.int32, device=dev).contiguous()
+        if len(_BT_INDPTR_CACHE) >= 32:
+            _BT_INDPTR_CACHE.clear()
+        _BT_INDPTR_CACHE[key] = t
+        return t
+
+
+def try_flash_attn_kvcache_paged(q_eff, k_cache, v_cache, block_table, seq_lens_gpu, page_size: int, scale=None):
+    """Single-launch zero-host-sync paged decode for FA flash_attn_with_kvcache (sq=1, NHD cache).
+
+    block_table: [B, max_pages] logical->physical page ids (row-major). seq_lens_gpu: int32 [B] on GPU
+    (already including any newly written k/v tokens). Returns [B, Hq, D] tensor or None to fall back.
+    """
+    try:
+        import torch
+        if q_eff.dtype != torch.float16 or k_cache.dtype != torch.float16 or v_cache.dtype != torch.float16:
+            return None
+        if q_eff.requires_grad or k_cache.requires_grad or v_cache.requires_grad:
+            return None
+        if q_eff.ndim != 3 or k_cache.ndim != 4 or v_cache.ndim != 4 or k_cache.shape != v_cache.shape:
+            return None
+        if not (q_eff.is_contiguous() and k_cache.is_contiguous() and v_cache.is_contiguous()):
+            return None
+        b, hq, d = (int(v) for v in q_eff.shape)
+        _, ps_k, hkv, d_k = (int(v) for v in k_cache.shape)
+        ps = int(page_size)
+        if b <= 0 or hq <= 0 or d not in (64, 128) or ps <= 0 or ps_k != ps or d_k != d or hkv <= 0 or (hq % hkv) != 0:
+            return None
+        if block_table.ndim != 2 or int(block_table.shape[0]) != b or int(block_table.shape[1]) <= 0:
+            return None
+        max_cols = int(block_table.shape[1])
+        if seq_lens_gpu.ndim != 1 or int(seq_lens_gpu.numel()) != b:
+            return None
+
+        dev = q_eff.device
+        if dev.type != "xpu":
+            return None
+        bt32 = block_table.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        seq32 = seq_lens_gpu if (seq_lens_gpu.dtype == torch.int32 and seq_lens_gpu.is_contiguous()) else seq_lens_gpu.to(device=dev, dtype=torch.int32).contiguous()
+        indptr_const = _get_cached_bt_indptr(torch, dev, b, max_cols)
+        scale_f = (d ** -0.5) if scale is None else float(scale)
+        if scale_f <= 0.0 or scale_f != scale_f:
+            return None
+
+        out = torch.empty((b, hq, d), dtype=torch.float16, device=dev)
+        if (q_eff.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() | out.data_ptr()) & 63:
+            return None
+        stem = "paged_decode_f16_d128" if d == 128 else "paged_decode_f16_d64"
+        ok = _launch(stem, b * hq, (
+            int(q_eff.data_ptr()), int(k_cache.data_ptr()), int(v_cache.data_ptr()), int(out.data_ptr()),
+            int(seq32.data_ptr()), int(indptr_const.data_ptr()), int(bt32.data_ptr()),
+            int(ps), int(0), int(hq), int(hkv), float(scale_f),
+        ), int(q_eff.data_ptr()), torch)
+        return out if ok else None
+    except Exception as e:
+        _note_exception("try_flash_attn_kvcache_paged", e)
+        return None
