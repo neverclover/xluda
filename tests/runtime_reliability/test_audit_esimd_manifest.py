@@ -43,14 +43,17 @@ class RepositoryManifestTests(unittest.TestCase):
         self.assertEqual(report["manifest_count"], len(stems))
         self.assertEqual(report["zebin_count"], 35)
         self.assertEqual(report["manifest_count"], 35)
-        self.assertEqual(report["registered_count"], 12)
-        self.assertEqual(report["unregistered_count"], 23)
+        self.assertEqual(report["registered_count"], 35)
+        self.assertEqual(report["unregistered_count"], 0)
         registered = report["registered_stems"]
         self.assertIn("kv_append_paged_f16", registered)
         self.assertIn("paged_decode_f16_d128", registered)
+        self.assertIn("gemv_bf16_r1", registered)
+        self.assertIn("layernorm_f16_wb", registered)
+        self.assertIn("softmax_bf16_sm", registered)
         self.assertEqual(registered, sorted(set(registered)))
-        self.assertEqual(len(registered), 12)
-        self.assertEqual(report["unregistered_stems"], sorted(stems.difference(registered)))
+        self.assertEqual(len(registered), 35)
+        self.assertEqual(report["unregistered_stems"], [])
         self.assertEqual(report["registered_without_zebin"], [])
 
 
@@ -132,10 +135,18 @@ class ManifestFixtureTests(TemporaryAuditTest):
         self.assert_only_issue("arg_count_mismatches", self.target.name)
 
     def test_invalid_bx(self):
-        for bx in (256, 0, -1):
+        for bx in (0, -1, 1025, 4096):
             with self.subTest(bx=bx):
                 self.write_specs(bx)
                 self.assert_only_issue("invalid_bx", self.target.stem)
+
+    def test_valid_wide_bx_accepted(self):
+        for bx in (64, 128, 256, 512, 1024):
+            with self.subTest(bx=bx):
+                self.write_specs(bx)
+                report = audit.audit_kernel_dir(self.directory, self.spec_file)
+                self.assertEqual(report["issues"]["invalid_bx"], [])
+                self.assertIs(report["ok"], True)
 
     def test_optional_fields_and_coverage_gaps(self):
         self.write_specs(bx=1)

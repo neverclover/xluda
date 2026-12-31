@@ -7,115 +7,171 @@
   "kernels": {
     "fused_add_rmsnorm_bf16.zebin": {
       "sha256": "3ac4fe2cbeec0686488f02718a83084eac05a575401b8cbf573ef2223ef90019",
-      "bytes": 21576
+      "bytes": 21576,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_125FusedAddRmsNormBf16KernelE",
+      "num_args": 7
     },
     "fused_add_rmsnorm_f16.zebin": {
       "sha256": "ff75aa9d1cf9f85bf6c687ecb1980b8a73c792b0257c2524664ca27b3fb6b8dd",
-      "bytes": 17784
+      "bytes": 17784,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_124FusedAddRmsNormF16KernelE",
+      "num_args": 7
     },
     "gemv_bf16_r1.zebin": {
       "sha256": "8dbcf2e50b7e502596a2754df219e88deb6e5c827cd01b0b2891b220dc36c05a",
-      "bytes": 12808
+      "bytes": 12808,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_114GemvBf16KernelILi1EEE",
+      "num_args": 6
     },
     "gemv_bf16_r2.zebin": {
       "sha256": "18c3d1177f589205bf0979fa5072696d03e799d3324bc416d501ebeca9671274",
-      "bytes": 15072
+      "bytes": 15072,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_114GemvBf16KernelILi2EEE",
+      "num_args": 6
     },
     "gemv_bf16_r3.zebin": {
       "sha256": "d55a3a99127ed0271f1c8ee8a75fce3bed9f9686ab61837bcce26251090ebdbe",
-      "bytes": 15920
+      "bytes": 15920,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_114GemvBf16KernelILi3EEE",
+      "num_args": 6
     },
     "gemv_bf16_r4.zebin": {
       "sha256": "0f63a3ab5c6f8bffe800f6aa77931134756527726b032d42d4d5b8d3596aff59",
-      "bytes": 16880
+      "bytes": 16880,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_114GemvBf16KernelILi4EEE",
+      "num_args": 6
     },
     "gemv_f16_r1.zebin": {
       "sha256": "ce49cf978c4c8adf8864266366a0cbeae2ac14e44bb614eff8e4918694a6885d",
-      "bytes": 11184
+      "bytes": 11184,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_113GemvF16KernelILi1EEE",
+      "num_args": 6
     },
     "gemv_f16_r2.zebin": {
       "sha256": "ec91195181ae74ac03180c7d9fede9e9f4495db1ac404de467138b175a1f7a6b",
-      "bytes": 13216
+      "bytes": 13216,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_113GemvF16KernelILi2EEE",
+      "num_args": 6
     },
     "gemv_f16_r3.zebin": {
       "sha256": "96182ddc527f118150474b3b12413f489df2a69f9984036e0f31dfa47072e46a",
-      "bytes": 13864
+      "bytes": 13864,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_113GemvF16KernelILi3EEE",
+      "num_args": 6
     },
     "gemv_f16_r4.zebin": {
       "sha256": "97d2472d23737c2e2de18159cde5268e34b5d20df491b339f5cd4c788d992558",
-      "bytes": 14584
+      "bytes": 14584,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_113GemvF16KernelILi4EEE",
+      "num_args": 6
     },
     "layernorm_bf16_wg128.zebin": {
       "sha256": "f194912ba336f872b6b10a9b6fd5290a72bc8bdafa342f077eb371d31ef2f376",
-      "bytes": 22408
+      "bytes": 22408,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_119LayerNormBf16KernelILi128EEE",
+      "num_args": 7
     },
     "layernorm_bf16_wg64.zebin": {
       "sha256": "bcfe21225963756eeae43cad00ff9e2ab4c7206af56c17e782ec716b4081dca2",
-      "bytes": 22424
+      "bytes": 22424,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_119LayerNormBf16KernelILi64EEE",
+      "num_args": 7
     },
     "layernorm_f16_w.zebin": {
       "sha256": "e814d680b56319bd2c34b950d5769e3c32b4adf3c3422473059c9864595c8ff6",
-      "bytes": 16000
+      "bytes": 16000,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_117LayerNormF16WOnlyE",
+      "num_args": 5
     },
     "layernorm_f16_wb.zebin": {
       "sha256": "1714020937755f1ebf34d097315897f68c1c05a43e238076cace8ff27ac7a906",
-      "bytes": 17424
+      "bytes": 17424,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_114LayerNormF16WBE",
+      "num_args": 6
     },
     "layernorm_f32_wg128.zebin": {
       "sha256": "599e5def98c1b7bb76ad8415e72baa6e5276a8b44241ac32c41028e31a64bf23",
-      "bytes": 16136
+      "bytes": 16136,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_118LayerNormF32KernelILi128EEE",
+      "num_args": 7
     },
     "layernorm_f32_wg64.zebin": {
       "sha256": "6fb2b2dcea995114a53370e713002625419c83c41bb4566f4ab33acd8b601fc5",
-      "bytes": 16128
+      "bytes": 16128,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_118LayerNormF32KernelILi64EEE",
+      "num_args": 7
     },
     "rmsnorm_bf16.zebin": {
       "sha256": "04ac225656f7924f666f07edd7210bc36c685286e570738a4c86d538dd08f568",
-      "bytes": 17488
+      "bytes": 17488,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_117RmsNormBf16KernelE",
+      "num_args": 5
     },
     "rmsnorm_f16.zebin": {
       "sha256": "dbe5c2aeafebdbb85d0cbd8a3aa457a9e37d9e3ce955706f057cc8d6dcec8bdb",
-      "bytes": 14792
+      "bytes": 14792,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_116RmsNormF16KernelE",
+      "num_args": 5
     },
     "rope_f16_q.zebin": {
       "sha256": "fcbc7c79106e201502bc25ffa596e19bc755e99886507dc0edc9c238ef6dcf45",
-      "bytes": 39360
+      "bytes": 39360,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_118RopeF16QOnlyKernelE",
+      "num_args": 7
     },
     "rope_f16_qk.zebin": {
       "sha256": "126ecd4e23989b7d0fdc6295d6aa496ceb7294e0d1c47dbfc042511a79bf2d5e",
-      "bytes": 42568
+      "bytes": 42568,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_115RopeF16QKKernelE",
+      "num_args": 9
     },
     "sdpa_decode_f16_o1_d128_s4_aligned.zebin": {
       "sha256": "671a9de3045bdbdd6c8930d3602fd8caaeea9ecf764438b3c3a714338919bbcd",
-      "bytes": 35896
+      "bytes": 35896,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_125SdpaDecodeF16Order1KernelILi128ELi4ELi8ELb1EEE",
+      "num_args": 9
     },
     "sdpa_decode_f16_o1_d64_s4_aligned.zebin": {
       "sha256": "76fa038f64f66bb7f91a886706211df6d25ec7da3076e250fbc1939f3368fab6",
-      "bytes": 31896
+      "bytes": 31896,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_125SdpaDecodeF16Order1KernelILi64ELi4ELi8ELb1EEE",
+      "num_args": 9
     },
     "sdpa_decode_o1_d128_s16_aligned.zebin": {
       "sha256": "ef74f1993d1dce43cbbc380f968d2e12f9cb9c49ab8e30a61d124bd87aa2e69f",
-      "bytes": 44320
+      "bytes": 44320,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_122SdpaDecodeOrder1KernelILi128ELi16ELb1EEE",
+      "num_args": 9
     },
     "sdpa_decode_o1_d64_s16_aligned.zebin": {
       "sha256": "1a17974eae292039e4e6a7f1c8087c61eb834c6ebab321d125caede9e6efc98b",
-      "bytes": 39480
+      "bytes": 39480,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_122SdpaDecodeOrder1KernelILi64ELi16ELb1EEE",
+      "num_args": 9
     },
     "softmax_bf16_online.zebin": {
       "sha256": "eb9f59ef6e3f6db591557184adb6d2a8edf997e9cafe6770e28032ec9779f78b",
-      "bytes": 21320
+      "bytes": 21320,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_123SoftmaxBf16OnlineKernelE",
+      "num_args": 3
     },
     "softmax_bf16_reg1024.zebin": {
       "sha256": "166f36b2e19b4668c856c4a30f9d021a7ecf4022c52ebdb0c78554b7c4823b0e",
-      "bytes": 16072
+      "bytes": 16072,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_124SoftmaxBf16Reg1024KernelE",
+      "num_args": 3
     },
     "softmax_bf16_sm.zebin": {
       "sha256": "19d0f8b86f7032151b0ea1ff1c86d72d1eae0318933283b071f5ec52db2c0375",
-      "bytes": 24896
+      "bytes": 24896,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_122SoftmaxBf16SmallKernelE",
+      "num_args": 4
     },
     "softmax_f16.zebin": {
       "sha256": "32c74257952bd5878da194a3e6bf613d0ca31bb472857d817241b41a7ef4e531",
-      "bytes": 24184
+      "bytes": 24184,
+      "entry_name": "_ZTSN5aurex12_GLOBAL__N_116SoftmaxF16KernelE",
+      "num_args": 3
     },
     "paged_decode_f16_d128.zebin": {
       "sha256": "3034672f385b6fa45e9ebe3caddb22999d5f857b166c17230f809a5c8975111d",

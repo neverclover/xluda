@@ -74,8 +74,31 @@ class _KernelSpec:
         return tuple(8 if c == "p" else 4 for c in self.sig)
 
 
-# Declarative single source of truth for native-launched kernels (all bx <= 128).
+# Declarative single source of truth for native-launched kernels (bx validated in [1, 1024]).
 _KERNEL_SPECS = {
+    "gemv_bf16_r1": _KernelSpec("gemv_bf16_r1", 256, ("ppp" + "iii")),
+    "gemv_bf16_r2": _KernelSpec("gemv_bf16_r2", 256, ("ppp" + "iii")),
+    "gemv_bf16_r3": _KernelSpec("gemv_bf16_r3", 256, ("ppp" + "iii")),
+    "gemv_bf16_r4": _KernelSpec("gemv_bf16_r4", 256, ("ppp" + "iii")),
+    "gemv_f16_r1": _KernelSpec("gemv_f16_r1", 128, ("ppp" + "iii")),
+    "gemv_f16_r2": _KernelSpec("gemv_f16_r2", 128, ("ppp" + "iii")),
+    "gemv_f16_r3": _KernelSpec("gemv_f16_r3", 128, ("ppp" + "iii")),
+    "gemv_f16_r4": _KernelSpec("gemv_f16_r4", 128, ("ppp" + "iii")),
+    "layernorm_bf16_wg128": _KernelSpec("layernorm_bf16_wg128", 128, ("pppp" + "i" + "f" + "i")),
+    "layernorm_bf16_wg64": _KernelSpec("layernorm_bf16_wg64", 64, ("pppp" + "i" + "f" + "i")),
+    "layernorm_f16_w": _KernelSpec("layernorm_f16_w", 128, ("ppp" + "i" + "f")),
+    "layernorm_f16_wb": _KernelSpec("layernorm_f16_wb", 128, ("pppp" + "i" + "f")),
+    "layernorm_f32_wg128": _KernelSpec("layernorm_f32_wg128", 128, ("pppp" + "i" + "f" + "i")),
+    "layernorm_f32_wg64": _KernelSpec("layernorm_f32_wg64", 64, ("pppp" + "i" + "f" + "i")),
+    "rope_f16_q": _KernelSpec("rope_f16_q", 128, ("p" + "i" * 5 + "f")),
+    "rope_f16_qk": _KernelSpec("rope_f16_qk", 128, ("pp" + "i" * 6 + "f")),
+    "sdpa_decode_f16_o1_d64_s4_aligned": _KernelSpec("sdpa_decode_f16_o1_d64_s4_aligned", 128, ("pppp" + "i" * 4 + "f")),
+    "sdpa_decode_o1_d128_s16_aligned": _KernelSpec("sdpa_decode_o1_d128_s16_aligned", 512, ("pppp" + "i" * 4 + "f")),
+    "sdpa_decode_o1_d64_s16_aligned": _KernelSpec("sdpa_decode_o1_d64_s16_aligned", 512, ("pppp" + "i" * 4 + "f")),
+    "softmax_bf16_online": _KernelSpec("softmax_bf16_online", 128, "ppi"),
+    "softmax_bf16_reg1024": _KernelSpec("softmax_bf16_reg1024", 128, "ppi"),
+    "softmax_bf16_sm": _KernelSpec("softmax_bf16_sm", 128, "ppii"),
+    "softmax_f16": _KernelSpec("softmax_f16", 128, "ppi"),
     "rmsnorm_f16": _KernelSpec("rmsnorm_f16", 64, ("ppp" + "i" + "f")),
     "rmsnorm_bf16": _KernelSpec("rmsnorm_bf16", 64, ("ppp" + "i" + "f")),
     "fused_add_rmsnorm_f16": _KernelSpec("fused_add_rmsnorm_f16", 64, ("ppppp" + "i" + "f")),
@@ -140,8 +163,17 @@ def _is_enabled() -> bool:
     return _ENABLED_CACHE
 
 
+_NATIVE_ALLOWED_CACHE = None
+_ESIMD_LN_ENABLED = os.environ.get("CUDA_A770_ESIMD_LN", "1") != "0"
+_ESIMD_SOFTMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_SOFTMAX", "1") != "0"
+_ESIMD_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_GEMV", "1") != "0"
+
+
 def _native_launch_allowed() -> bool:
-    return os.environ.get("CUDA_A770_ESIMD_NATIVE_LAUNCH", "1") != "0"
+    global _NATIVE_ALLOWED_CACHE
+    if _NATIVE_ALLOWED_CACHE is None:
+        _NATIVE_ALLOWED_CACHE = os.environ.get("CUDA_A770_ESIMD_NATIVE_LAUNCH", "1") != "0"
+    return _NATIVE_ALLOWED_CACHE
 
 
 def _find_kernel_dir():
@@ -176,14 +208,17 @@ class _Runtime:
     def __init__(self, kdir: pathlib.Path):
         self.kdir = kdir
         manifest_path = kdir / "manifest.json"
+        self._expected_sha = {}
+        self._verified_stems = set()
         if manifest_path.is_file():
             try:
                 m = json.loads(manifest_path.read_text(encoding="utf-8"))
                 for fname, info in (m.get("kernels") or {}).items():
                     if isinstance(info, dict) and info.get("sha256"):
-                        self._verify_hash(kdir / fname, info["sha256"])
+                        key_stem = fname[:-6] if str(fname).endswith(".zebin") else str(fname)
+                        self._expected_sha[key_stem] = str(info["sha256"]).lower()
             except Exception:
-                pass
+                self._expected_sha = {}
 
         self.z = C.CDLL(r"C:\Windows\System32\ze_loader.dll")
         z = self.z
@@ -253,8 +288,8 @@ class _Runtime:
 
     @staticmethod
     def _verify_hash(path: pathlib.Path, expected: str) -> None:
-        # Trust local install; hash check done lazily only once per file if desired (skip runtime cost).
-        return None
+        if expected and hashlib.sha256(path.read_bytes()).hexdigest().lower() != str(expected).lower():
+            raise RuntimeError(f".zebin sha256 mismatch: {path.name}")
 
     def _device_for_context(self, ze_ctx, sample_ptr) -> int:
         cached = self._dev_cache.get(ze_ctx)
@@ -307,6 +342,9 @@ class _Runtime:
         path = self.kdir / f"{stem}.zebin"
         if not path.is_file():
             raise RuntimeError(f"missing .zebin: {path}")
+        if stem not in self._verified_stems:
+            self._verify_hash(path, self._expected_sha.get(stem, ""))
+            self._verified_stems.add(stem)
         blob = path.read_bytes()
         buf = C.create_string_buffer(blob)
         md = (C.c_ubyte * 64)()
@@ -603,8 +641,10 @@ def _create_native_kernel(lib, spec: _KernelSpec, kdir: pathlib.Path, sample_ptr
             refs.append(C.c_uint64.from_address(addr))
         elif ch == "i":
             refs.append(C.c_int32.from_address(addr))
-        else:
+        elif ch == "f":
             refs.append(C.c_float.from_address(addr))
+        else:
+            raise ValueError(f"unsupported sig char {ch!r} for {spec.stem}")
     return _NativeKernel(spec.stem, h, refs)
 
 
@@ -711,6 +751,8 @@ def try_rmsnorm(input_t, weight_t, eps=1e-6, out=None):
         import torch
         if input_t.dtype not in (torch.float16, torch.bfloat16) or weight_t.dtype != input_t.dtype:
             return None
+        if input_t.device.type != "xpu" or weight_t.device != input_t.device:
+            return None
         if input_t.requires_grad or weight_t.requires_grad:
             return None
         if not input_t.is_contiguous() or not weight_t.is_contiguous() or input_t.ndim < 1:
@@ -735,6 +777,177 @@ def try_rmsnorm(input_t, weight_t, eps=1e-6, out=None):
         return out_t if ok else None
     except Exception as e:
         _note_exception("try_rmsnorm", e)
+        return None
+
+
+
+def try_layernorm(input_t, weight_t=None, bias_t=None, eps=1e-5, out=None):
+    """Whitelisted native/Py-L0 LayerNorm via Aurex zebin stems.
+
+    Requires inference tensors (requires_grad=False), contiguous last-dim `cols` divisible by 8,
+    and 16-byte aligned pointers for vector loads. Returns `out` tensor or None for fallback.
+    Set `CUDA_A770_ESIMD_LN=0` to disable this path explicitly.
+    """
+    try:
+        import torch
+        if not _ESIMD_LN_ENABLED:
+            return None
+        if input_t.dtype not in (torch.float16, torch.bfloat16, torch.float32) or input_t.ndim < 1:
+            return None
+        if not input_t.is_contiguous() or input_t.device.type != "xpu" or input_t.requires_grad:
+            return None
+        cols = int(input_t.shape[-1])
+        rows = int(input_t.numel()) // cols if cols > 0 else 0
+        if rows <= 0 or cols <= 0 or (cols % 8) != 0 or cols > 65536:
+            return None
+        w_ok = weight_t is not None and not weight_t.requires_grad and weight_t.dtype == input_t.dtype and tuple(weight_t.shape) == (cols,) and weight_t.is_contiguous() and weight_t.device == input_t.device
+        b_ok = bias_t is not None and not bias_t.requires_grad and bias_t.dtype == input_t.dtype and tuple(bias_t.shape) == (cols,) and bias_t.is_contiguous() and bias_t.device == input_t.device
+        if weight_t is not None and not w_ok:
+            return None
+        if bias_t is not None and not b_ok:
+            return None
+
+        dt = input_t.dtype
+        if dt == torch.float16:
+            if weight_t is not None and bias_t is not None:
+                stem = "layernorm_f16_wb"
+            elif weight_t is not None and bias_t is None:
+                stem = "layernorm_f16_w"
+            else:
+                return None
+        elif dt == torch.bfloat16:
+            stem = "layernorm_bf16_wg64" if cols <= 1024 else "layernorm_bf16_wg128"
+        else:
+            stem = "layernorm_f32_wg64" if cols <= 512 else "layernorm_f32_wg128"
+
+        if out is None:
+            out_t = torch.empty_like(input_t)
+        else:
+            if out.dtype != input_t.dtype or tuple(out.shape) != tuple(input_t.shape) or not out.is_contiguous() or out.device != input_t.device:
+                return None
+            out_t = out
+
+        ptrs = [input_t.data_ptr(), out_t.data_ptr()]
+        if weight_t is not None:
+            ptrs.append(weight_t.data_ptr())
+        if bias_t is not None:
+            ptrs.append(bias_t.data_ptr())
+        if any((int(pt) & 15) != 0 for pt in ptrs):
+            return None
+
+        xp = int(input_t.data_ptr())
+        wp = int(weight_t.data_ptr()) if weight_t is not None else xp
+        bp = int(bias_t.data_ptr()) if bias_t is not None else xp
+        yp = int(out_t.data_ptr())
+        if stem == "layernorm_f16_wb":
+            vals = (xp, wp, bp, yp, cols, float(eps))
+        elif stem == "layernorm_f16_w":
+            vals = (xp, wp, yp, cols, float(eps))
+        else:
+            flags = (1 if weight_t is not None else 0) | (2 if bias_t is not None else 0)
+            vals = (xp, wp, bp, yp, cols, float(eps), flags)
+
+        ok = _launch(stem, rows, vals, xp, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_layernorm", e)
+        return None
+
+
+def try_softmax(input_t, dim: int = -1, out=None):
+    """Whitelisted last-dim softmax via Aurex zebin stems (fp16 + bf16 variants).
+
+    Only last-dimension inference softmax on contiguous tensors is accepted; `cols`<=32768.
+    Set `CUDA_A770_ESIMD_SOFTMAX=0` to disable explicitly.
+    """
+    try:
+        import torch
+        if not _ESIMD_SOFTMAX_ENABLED:
+            return None
+        if input_t.dtype not in (torch.float16, torch.bfloat16) or input_t.ndim < 1:
+            return None
+        if input_t.device.type != "xpu" or input_t.requires_grad or not input_t.is_contiguous():
+            return None
+        nd = input_t.ndim
+        norm_dim = dim if dim >= 0 else dim + nd
+        if norm_dim != nd - 1:
+            return None
+        cols = int(input_t.shape[-1])
+        rows = int(input_t.numel()) // cols if cols > 0 else 0
+        if rows <= 0 or cols <= 0 or cols > 32768:
+            return None
+        if out is None:
+            out_t = torch.empty_like(input_t)
+        else:
+            if out.dtype != input_t.dtype or tuple(out.shape) != tuple(input_t.shape) or not out.is_contiguous() or out.device != input_t.device:
+                return None
+            out_t = out
+        xp, yp = int(input_t.data_ptr()), int(out_t.data_ptr())
+        if (xp & 15) != 0 or (yp & 15) != 0:
+            return None
+
+        if input_t.dtype == torch.float16:
+            stem, gx, vals = "softmax_f16", rows, (xp, yp, cols)
+        else:
+            if cols <= 128:
+                stem, gx, vals = "softmax_bf16_sm", (rows + 7) // 8, (xp, yp, rows, cols)
+            elif cols <= 1024 and (cols % 8) == 0:
+                stem, gx, vals = "softmax_bf16_reg1024", rows, (xp, yp, cols)
+            else:
+                stem, gx, vals = "softmax_bf16_online", rows, (xp, yp, cols)
+        ok = _launch(stem, gx, vals, xp, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_softmax", e)
+        return None
+
+
+def try_gemv(weight_t, x_t, out=None):
+    """Whitelisted skinny GEMV / small-batch linear x @ W.T (batch rows 1..4) via Aurex gemv stems.
+
+    `weight_t` is [M, K] row-major contiguous, `x_t` is [K] or [B, K] with B in {1,2,3,4}.
+    Requires K divisible by 8 and 16-byte aligned pointers for vector loads.
+    Set `CUDA_A770_ESIMD_GEMV=0` to disable explicitly.
+    """
+    try:
+        import torch
+        if not _ESIMD_GEMV_ENABLED:
+            return None
+        if weight_t.dtype not in (torch.float16, torch.bfloat16) or x_t.dtype != weight_t.dtype:
+            return None
+        if weight_t.ndim != 2 or x_t.ndim not in (1, 2):
+            return None
+        if weight_t.requires_grad or x_t.requires_grad or not weight_t.is_contiguous() or not x_t.is_contiguous():
+            return None
+        m_dim, k_dim = int(weight_t.shape[0]), int(weight_t.shape[1])
+        x_was_1d = x_t.ndim == 1
+        b_rows = 1 if x_was_1d else int(x_t.shape[0])
+        xk = k_dim if x_was_1d else int(x_t.shape[1])
+        if xk != k_dim or b_rows not in (1, 2, 3, 4):
+            return None
+        if m_dim <= 0 or k_dim <= 0 or k_dim > 131072 or (k_dim % 8) != 0:
+            return None
+        if weight_t.device.type != "xpu" or x_t.device != weight_t.device:
+            return None
+        if out is None:
+            full_out = torch.empty((b_rows, m_dim), dtype=weight_t.dtype, device=weight_t.device)
+        else:
+            want_shape = (m_dim,) if x_was_1d else (b_rows, m_dim)
+            if out.dtype != weight_t.dtype or tuple(out.shape) != want_shape or not out.is_contiguous() or out.device != weight_t.device:
+                return None
+            full_out = out if not x_was_1d else out.view(1, m_dim)
+
+        wptr, xptr, yptr = int(weight_t.data_ptr()), int(x_t.data_ptr()), int(full_out.data_ptr())
+        if (wptr & 15) or (xptr & 15) or (yptr & 15):
+            return None
+        stem = (f"gemv_f16_r{b_rows}" if weight_t.dtype == torch.float16 else f"gemv_bf16_r{b_rows}")
+        gx = (m_dim + 7) // 8 if weight_t.dtype == torch.float16 else (m_dim + 15) // 16
+        ok = _launch(stem, gx, (wptr, xptr, yptr, m_dim, k_dim, b_rows), wptr, torch)
+        if not ok:
+            return None
+        return full_out.view(m_dim) if x_was_1d else full_out
+    except Exception as e:
+        _note_exception("try_gemv", e)
         return None
 
 

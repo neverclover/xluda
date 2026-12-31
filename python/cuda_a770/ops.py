@@ -22,6 +22,15 @@ one dispatcher call. Import the module once before eager or compiled use::
   The returned int32 [B] lengths are on seq_lens.device. Callers supply
   valid, non-overlapping slots for all appended tokens.
 
+* layernorm normalizes the last dimension (weight and bias optional). ESIMD
+  fast path handles contiguous XPU input with cols % 8 == 0 (FP16 requires weight).
+* softmax computes softmax along dim (ESIMD fast path on last dim for FP16/BF16).
+* linear computes x @ weight.T for x [..., K] and weight [M, K]. ESIMD GEMV
+  fast path handles contiguous inference input with batch rows 1..4 and K % 8 == 0.
+* paged_decode runs single-token paged KV decode for q [B, H_q, D] and CSR page
+  metadata (indptr, indices, last_page_len). scale <= 0 means 1/sqrt(D).
+  Caches and metadata tensors are never mutated.
+
 Fake implementations infer metadata without launching kernels. In particular,
 pointwise fallbacks on transposed inputs can produce non-contiguous outputs.
 
@@ -31,6 +40,8 @@ On Windows, initialize vcvars64.bat and match Triton's SYCL runtime to PyTorch
 for the Inductor probe. The suite checks eager and compiled cache writes,
 multi-page appends, repeated decoding and fake layouts.
 """
+
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -172,10 +183,143 @@ def _kv_append_paged_fake(
     return seq_lens.new_empty(seq_lens.shape, dtype=torch.int32)
 
 
+@torch.library.custom_op("xluda::layernorm", mutates_args=[])
+def layernorm(
+    x: Tensor,
+    weight: Optional[Tensor] = None,
+    bias: Optional[Tensor] = None,
+    eps: float = 1e-5,
+) -> Tensor:
+    if x.ndim == 0:
+        raise ValueError("layernorm expects at least 1D input")
+    cols = int(x.shape[-1])
+    for name, p in (("weight", weight), ("bias", bias)):
+        if p is not None and (tuple(p.shape) != (cols,) or p.device != x.device):
+            raise ValueError(f"layernorm {name} must have shape ({cols},) on the input device")
+    if x.device.type == "xpu":
+        out = esimd_l0.try_layernorm(x, weight, bias, eps)
+        if out is not None:
+            return out
+
+    xf = x.float()
+    mean = xf.mean(dim=-1, keepdim=True)
+    var = (xf - mean).square().mean(dim=-1, keepdim=True)
+    y = (xf - mean) * torch.rsqrt(var + eps)
+    if weight is not None:
+        y = y * weight.float()
+    if bias is not None:
+        y = y + bias.float()
+    return y.to(x.dtype)
+
+
+@torch.library.register_fake("xluda::layernorm")
+def _layernorm_fake(
+    x: Tensor,
+    weight: Optional[Tensor] = None,
+    bias: Optional[Tensor] = None,
+    eps: float = 1e-5,
+) -> Tensor:
+    return x.new_empty(x.shape)
+
+
+@torch.library.custom_op("xluda::softmax", mutates_args=[])
+def softmax(x: Tensor, dim: int = -1) -> Tensor:
+    if x.ndim == 0:
+        raise ValueError("softmax expects at least 1D input")
+    nd = x.ndim
+    if not (-nd <= dim < nd):
+        raise IndexError(f"dim {dim} out of range for {nd}D tensor")
+    if x.device.type == "xpu":
+        out = esimd_l0.try_softmax(x, dim)
+        if out is not None:
+            return out
+    return torch.softmax(x.float(), dim=dim).to(x.dtype)
+
+
+@torch.library.register_fake("xluda::softmax")
+def _softmax_fake(x: Tensor, dim: int = -1) -> Tensor:
+    return x.new_empty(x.shape)
+
+
+@torch.library.custom_op("xluda::linear", mutates_args=[])
+def linear(x: Tensor, weight: Tensor) -> Tensor:
+    if x.ndim == 0 or weight.ndim != 2 or int(x.shape[-1]) != int(weight.shape[1]):
+        raise ValueError("linear expects x [..., K] and weight [M, K] with matching K")
+    if x.device.type == "xpu" and weight.device == x.device:
+        out = esimd_l0.try_gemv(weight, x)
+        if out is not None:
+            return out
+    return F.linear(x, weight)
+
+
+@torch.library.register_fake("xluda::linear")
+def _linear_fake(x: Tensor, weight: Tensor) -> Tensor:
+    return x.new_empty((*x.shape[:-1], int(weight.shape[0])))
+
+
+@torch.library.custom_op("xluda::paged_decode", mutates_args=[])
+def paged_decode(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    indptr: Tensor,
+    indices: Tensor,
+    last_page_len: Tensor,
+    page_size: int = 16,
+    kv_layout: str = "NHD",
+    scale: float = 0.0,
+) -> Tensor:
+    layout = str(kv_layout).upper()
+    if layout not in ("NHD", "HND"):
+        raise ValueError("kv_layout must be 'NHD' or 'HND'")
+    if q.ndim != 3 or int(page_size) <= 0:
+        raise ValueError("paged_decode expects q [B, H_q, D] and page_size > 0")
+    b, hq, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    scale_f = (d ** -0.5) if float(scale) <= 0.0 else float(scale)
+    if q.device.type == "xpu":
+        out = esimd_l0.try_paged_sdpa_decode(
+            q, k_cache, v_cache, indptr, indices, last_page_len,
+            int(page_size), layout, scale_f, pos_encoding_mode="NONE",
+        )
+        if out is not None:
+            return out
+
+    k_seq, v_seq, seq_lens, max_sk = flashinfer_shim._gather_paged_kv_for_batch(
+        k_cache, v_cache, indptr, indices, last_page_len,
+        int(page_size), layout, q.device,
+    )
+    if max_sk == 0:
+        return torch.zeros_like(q)
+    col = torch.arange(max_sk, device=q.device, dtype=torch.long).view(1, 1, 1, max_sk)
+    valid = col < seq_lens.view(b, 1, 1, 1)
+    res = flashinfer_shim._core_attention_bhsd(
+        q.unsqueeze(2), k_seq, v_seq, causal=False, sm_scale=scale_f, custom_mask=valid,
+    )
+    return res.squeeze(2).contiguous()
+
+
+@torch.library.register_fake("xluda::paged_decode")
+def _paged_decode_fake(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    indptr: Tensor,
+    indices: Tensor,
+    last_page_len: Tensor,
+    page_size: int = 16,
+    kv_layout: str = "NHD",
+    scale: float = 0.0,
+) -> Tensor:
+    return q.new_empty(q.shape)
+
+
 def get_ops_summary() -> dict:
     """Return a fresh snapshot of the names and writes visible to the dispatcher."""
     writes = {}
-    for name in ("swiglu", "rmsnorm", "rope_packed", "kv_append_paged"):
+    for name in (
+        "swiglu", "rmsnorm", "rope_packed", "kv_append_paged",
+        "layernorm", "softmax", "linear", "paged_decode",
+    ):
         schema = getattr(torch.ops.xluda, name).default._schema
         writes[schema.name] = [
             arg.name for arg in schema.arguments

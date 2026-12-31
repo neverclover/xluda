@@ -151,7 +151,7 @@ def audit_kernel_dir(kernel_dir: Path, spec_file: Path) -> dict:
         "byte_size_mismatches": [],
         "non_elf_files": [],
         "arg_count_mismatches": [],
-        "invalid_bx": sorted(stem for stem, spec in specs.items() if not 1 <= spec["bx"] <= 128),
+        "invalid_bx": sorted(stem for stem, spec in specs.items() if not 1 <= spec["bx"] <= 1024),
     }
     for name, path in sorted(files.items()):
         data = path.read_bytes()

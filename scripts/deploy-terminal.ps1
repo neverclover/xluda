@@ -201,6 +201,7 @@ setlocal
 set "CUDA_A770_BIN_DIR=$binDir"
 set "CUDA_A770_TESTBED=$TestbedRoot"
 set "CUDA_A770_AUTO_ENABLE=1"
+set "CUDA_A770_DISABLE=0"
 if not defined CUDA_A770_CACHE_DIR set "CUDA_A770_CACHE_DIR=$CacheDir"
 set "ZES_ENABLE_SYSMAN=1"
 set "UR_L0_USE_IMMEDIATE_COMMANDLISTS=1"
@@ -217,6 +218,7 @@ $shellCmd = @"
 @echo off
 set "CUDA_A770_BIN_DIR=$binDir"
 set "CUDA_A770_AUTO_ENABLE=1"
+set "CUDA_A770_DISABLE=0"
 if not defined CUDA_A770_CACHE_DIR set "CUDA_A770_CACHE_DIR=$CacheDir"
 set "ZES_ENABLE_SYSMAN=1"
 set "UR_L0_USE_IMMEDIATE_COMMANDLISTS=1"
@@ -272,6 +274,7 @@ $oneApiArrayLiteral
     'CUDA_A770_BIN_DIR',
     'CUDA_A770_TESTBED',
     'CUDA_A770_AUTO_ENABLE',
+    'CUDA_A770_DISABLE',
     'CUDA_A770_CACHE_DIR',
     'CUDA_A770_SPOOF_NAME',
     'CUDA_A770_COMPUTE_CAP',
@@ -325,6 +328,7 @@ function global:cuda-a770-on {
     `$env:CUDA_A770_BIN_DIR = `$script:_CUDA_A770_BIN
     if (`$script:_CUDA_A770_TESTBED) { `$env:CUDA_A770_TESTBED = `$script:_CUDA_A770_TESTBED }
     `$env:CUDA_A770_AUTO_ENABLE = '1'
+    [Environment]::SetEnvironmentVariable('CUDA_A770_DISABLE', `$null, 'Process')
     if (-not `$env:CUDA_A770_CACHE_DIR) {
         `$env:CUDA_A770_CACHE_DIR = `$script:_CUDA_A770_CACHE_DIR
     }
@@ -382,15 +386,17 @@ function global:cuda-a770-off {
         Remove-Item -Path function:global:prompt -ErrorAction SilentlyContinue
     }
 
+    [Environment]::SetEnvironmentVariable('CUDA_A770_DISABLE', '1', 'Process')
     Remove-Variable -Name _CUDA_A770_SAVED -Scope Global -ErrorAction SilentlyContinue
     Remove-Variable -Name _CUDA_A770_PROMPT_SET -Scope Global -ErrorAction SilentlyContinue
 
     if (-not `$Quiet) {
-        Write-Host '[cuda-a770] Session deactivated; PATH and env restored.' -ForegroundColor Green
+        Write-Host '[cuda-a770] Session deactivated; PATH/env restored and child Python autoload disabled (CUDA_A770_DISABLE=1).' -ForegroundColor Green
     }
 }
 
 function global:cuda-a770-status {
+    param([switch]`$LiveProbes)
     `$active = [bool]`$global:_CUDA_A770_SAVED
     Write-Host "Session Active    : `$(if (`$active) { 'ON' } else { 'OFF' })"
     Write-Host "BinDir            : `$(`$script:_CUDA_A770_BIN) (exists: `$(Test-Path `$script:_CUDA_A770_BIN))"
@@ -400,8 +406,78 @@ function global:cuda-a770-status {
     foreach (`$k in `$script:_CUDA_A770_ENV_KEYS) {
         `$v = [Environment]::GetEnvironmentVariable(`$k, 'Process')
         if (`$null -ne `$v -and `$v -ne '') {
+            if (`$k -match 'KEY|TOKEN|SECRET') { `$v = '<masked>' }
             Write-Host "  `$k = `$v"
         }
+    }
+
+    # P0.5: Active Routing & Workarounds panel (bounded <=4s subprocess, never throws, cached probes by default).
+    try {
+        if (Test-Path `$script:_CUDA_A770_VENV_PYTHON) {
+            `$pyLines = @(
+                "import json, os, sys",
+                "os.environ['CUDA_A770_DISABLE'] = '1'",
+                "os.environ.pop('CUDA_A770_AUTO_ENABLE', None)",
+                "res = {}",
+                "try:",
+                "    from cuda_a770.shims import esimd_l0",
+                "    st = esimd_l0.get_stats()",
+                "    res['esimd'] = {'enabled': st.get('enabled'), 'native_available': st.get('native_available'), 'registered_specs': st.get('registered_specs'), 'native_loaded': st.get('kernels_native_loaded'), 'native_launches': st.get('launches_native_total'), 'python_launches': st.get('launches_python_total'), 'fallbacks': st.get('fallback_reasons', {}), 'native_disabled_stems': st.get('native_disabled_stems', [])}",
+                "except Exception as e:",
+                "    res['esimd_error'] = type(e).__name__",
+                "try:",
+                "    from cuda_a770._workaround_probes import collect_status_snapshot",
+                "    live = os.environ.get('CUDA_A770_STATUS_LIVE_PROBES', '0') == '1'",
+                "    res['workarounds_info'] = collect_status_snapshot(run_probes=live)",
+                "except Exception as e:",
+                "    res['wa_error'] = type(e).__name__",
+                "print('XLUDA_PANEL_JSON=' + json.dumps(res, sort_keys=True))"
+            )
+            `$pyScript = (`$pyLines) -join [Environment]::NewLine
+            `$psi = New-Object System.Diagnostics.ProcessStartInfo
+            `$psi.FileName = `$script:_CUDA_A770_VENV_PYTHON
+            `$psi.Arguments = '-B -X utf8 -c "' + `$pyScript + '"'
+            `$psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+            `$psi.UseShellExecute = `$false
+            `$psi.RedirectStandardOutput = `$true
+            `$psi.RedirectStandardError = `$true
+            `$psi.CreateNoWindow = `$true
+            `$psi.EnvironmentVariables['PYTHONWARNINGS'] = 'ignore'
+            `$psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+            if (`$LiveProbes) { `$psi.EnvironmentVariables['CUDA_A770_STATUS_LIVE_PROBES'] = '1' }
+            `$proc = New-Object System.Diagnostics.Process
+            `$proc.StartInfo = `$psi
+            `$null = `$proc.Start()
+            if (`$proc.WaitForExit(4000)) {
+                `$out = `$proc.StandardOutput.ReadToEnd()
+                foreach (`$line in (`$out -split '\r?\n')) {
+                    if (`$line.StartsWith('XLUDA_PANEL_JSON=')) {
+                        `$j = `$line.Substring(17) | ConvertFrom-Json
+                        Write-Host "Active Routing & Workarounds:"
+                        if (`$j.esimd) {
+                            Write-Host "  ESIMD Layer B    : enabled=`$(`$j.esimd.enabled) native_dll=`$(`$j.esimd.native_available) specs=`$(`$j.esimd.registered_specs) native_loaded=`$(`$j.esimd.native_loaded)"
+                            Write-Host "  ESIMD Launches   : native=`$(`$j.esimd.native_launches) python_l0=`$(`$j.esimd.python_launches)"
+                        }
+                        if (`$j.esimd_error) { Write-Host "  ESIMD Stats Error: `$(`$j.esimd_error)" }
+                        if (`$j.workarounds_info) {
+                            `$wi = `$j.workarounds_info
+                            Write-Host "  Workaround Mode  : live_probes=`$(`$LiveProbes.IsPresent) cache_dir=`$(`$wi.cache_dir)"
+                            foreach (`$w in `$wi.workarounds) {
+                                Write-Host "  WA `$(`$w.id.PadRight(30)) : state=`$(`$w.state) reason=`$(`$w.reason) tier=`$(`$w.tier)"
+                            }
+                            if (`$wi.warnings -and `$wi.warnings.Count -gt 0) { Write-Host "  WA Warnings      : `$(`$wi.warnings -join ', ')" }
+                        }
+                        break
+                    }
+                }
+            } else {
+                try { `$proc.Kill() } catch {}
+                Write-Host "Active Routing & Workarounds: (query timed out after 4s; use -LiveProbes for fresh probes or check python env)"
+            }
+            `$proc.Dispose()
+        }
+    } catch {
+        Write-Host "Active Routing & Workarounds: (panel query unavailable: `$(`$_.Exception.GetType().Name))"
     }
 }
 "@

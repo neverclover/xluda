@@ -41,7 +41,7 @@ class LayerBArchitecturePureTests(unittest.TestCase):
         for stem, sp in mod._KERNEL_SPECS.items():
             self.assertEqual(sp.stem, stem)
             self.assertGreaterEqual(sp.bx, 1)
-            self.assertLessEqual(sp.bx, 128, f"{stem} bx must be <= 128 on DG2 ESIMD")
+            self.assertLessEqual(sp.bx, 1024, f"{stem} bx must be in [1, 1024] for native L0 workgroups")
             self.assertTrue(set(sp.sig) <= set("pif"), stem)
         self.assertEqual(len(mod._KERNEL_SPECS["paged_decode_f16_d128"].sig), 12)
         self.assertEqual(len(mod._KERNEL_SPECS["rope_packed_f16"].sig), 16)

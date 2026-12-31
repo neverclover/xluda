@@ -228,8 +228,8 @@ A770_LB_API a770_lb_kernel_t a770_lb_create_kernel(
         set_st(fail_code(A770_LB_ERR_INVALID_ARG, "invalid create_kernel argument"));
         return nullptr;
     }
-    if (group_size_x == 0 || group_size_x > 128) {
-        set_st(fail_code(A770_LB_ERR_GROUP_SIZE, "group_size_x must be in [1,128] for DG2 ESIMD kernels"));
+    if (group_size_x == 0 || group_size_x > 1024) {
+        set_st(fail_code(A770_LB_ERR_GROUP_SIZE, "group_size_x must be in [1,1024] for DG2 kernels"));
         return nullptr;
     }
     if (num_args == 0 || num_args > A770_LB_MAX_ARGS) {

@@ -16,5 +16,7 @@ __all__ = [
     "get_state",
 ]
 
-if os.environ.get("CUDA_A770_AUTO_ENABLE") == "1":
+_disable_raw = (os.environ.get("CUDA_A770_DISABLE") or "").strip().lower()
+_auto_raw = (os.environ.get("CUDA_A770_AUTO_ENABLE") or "").strip().lower()
+if _disable_raw not in ("1", "true", "on", "yes") and _auto_raw in ("1", "true", "on", "yes"):
     enable()

@@ -55,7 +55,8 @@ A770_LB_API uint32_t a770_lb_last_l0_result(void);
  * - Loads .zebin as ZE_MODULE_FORMAT_NATIVE.
  * - entry_name_or_null == NULL auto-selects the first mangled (_Z...) kernel name.
  * - Verifies zeKernelGetProperties().numKernelArgs == num_args (prevents ABI mismatches).
- * - Sets fixed group size (group_size_x, 1, 1) once; group_size_x must be in [1, 128].
+ * - Sets fixed group size (group_size_x, 1, 1) once; group_size_x must be in [1, 1024]
+ *   (validated further by zeKernelSetGroupSize on device).
  * - Precomputes aligned argument offsets in an internal staging buffer readable via
  *   a770_lb_arg_storage() / a770_lb_arg_offset() so Python never allocates per-arg ctypes
  *   objects on the hot path.

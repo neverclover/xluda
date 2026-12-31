@@ -110,18 +110,41 @@ $ErrorActionPreference = 'Stop'
 $origPath = $env:PATH
 $origCap = $env:CUDA_A770_COMPUTE_CAP
 $origAuto = $env:CUDA_A770_AUTO_ENABLE
+$origDisable = $env:CUDA_A770_DISABLE
+$pyExe = '{ctx.venv_python}'
+if (-not (Test-Path $pyExe)) {{ $pyExe = 'python' }}
+$probeCode = 'import cuda_a770; print("XLUDA_CHILD_ENABLED=" + str(cuda_a770.is_enabled()))'
+$env:PYTHONDONTWRITEBYTECODE = '1'
 cuda-a770-on -Quiet
 $onStatus = (cuda-a770-status | Out-String)
-$onActive = ($env:CUDA_A770_AUTO_ENABLE -eq '1') -and ($env:PATH -ne $origPath)
+$onActive = ($env:CUDA_A770_AUTO_ENABLE -eq '1') -and ($env:PATH -ne $origPath) -and (-not $env:CUDA_A770_DISABLE)
 cuda-a770-off -Quiet
 $pathRestored = ($env:PATH -ceq $origPath)
 $capRestored = ($env:CUDA_A770_COMPUTE_CAP -eq $origCap)
 $autoRestored = ($env:CUDA_A770_AUTO_ENABLE -eq $origAuto)
+$disableSetOnOff = ($env:CUDA_A770_DISABLE -eq '1')
+$offChildOut = (& $pyExe -B -X utf8 -c $probeCode 2>$null | Out-String)
+$offChildDisabled = ($offChildOut -match 'XLUDA_CHILD_ENABLED=False')
+[Environment]::SetEnvironmentVariable('CUDA_A770_DISABLE', $null, 'Process')
+$env:CUDA_A770_AUTO_ENABLE = '0'
+$auto0ChildOut = (& $pyExe -B -X utf8 -c $probeCode 2>$null | Out-String)
+$auto0ChildDisabled = ($auto0ChildOut -match 'XLUDA_CHILD_ENABLED=False')
+[Environment]::SetEnvironmentVariable('CUDA_A770_AUTO_ENABLE', $origAuto, 'Process')
+cuda-a770-on -Quiet
+$reactivateOk = (($env:CUDA_A770_AUTO_ENABLE -eq '1') -and (-not $env:CUDA_A770_DISABLE))
+cuda-a770-off -Quiet
+[Environment]::SetEnvironmentVariable('CUDA_A770_AUTO_ENABLE', $origAuto, 'Process')
+[Environment]::SetEnvironmentVariable('CUDA_A770_DISABLE', $origDisable, 'Process')
+$env:PATH = $origPath
 @{{
   on_active = $onActive
   path_restored = $pathRestored
   cap_restored = $capRestored
   auto_restored = $autoRestored
+  disable_set_on_off = $disableSetOnOff
+  child_off_disabled = $offChildDisabled
+  child_auto0_disabled = $auto0ChildDisabled
+  reactivate_ok = $reactivateOk
   orig_len = $origPath.Length
   final_len = $env:PATH.Length
   status_has_active = ($onStatus -match 'ACTIVE|ENABLED|ON')
@@ -139,6 +162,11 @@ $autoRestored = ($env:CUDA_A770_AUTO_ENABLE -eq $origAuto)
             and bool(info.get("path_restored"))
             and bool(info.get("auto_restored"))
             and bool(info.get("cap_restored"))
+            and bool(info.get("disable_set_on_off"))
+            and bool(info.get("child_off_disabled"))
+            and bool(info.get("child_auto0_disabled"))
+            and bool(info.get("reactivate_ok"))
+            and bool(info.get("status_has_active"))
         )
         cat.checks.append(
             CheckResult(
@@ -148,6 +176,8 @@ $autoRestored = ($env:CUDA_A770_AUTO_ENABLE -eq $origAuto)
                 "PASS" if ok_ps else "FAIL",
                 f"rc={r_ps['rc']} on_active={info.get('on_active')} path_restored={info.get('path_restored')} "
                 f"auto_restored={info.get('auto_restored')} cap_restored={info.get('cap_restored')} "
+                f"disable_off={info.get('disable_set_on_off')} child_off_dis={info.get('child_off_disabled')} "
+                f"child_auto0_dis={info.get('child_auto0_disabled')} react={info.get('reactivate_ok')} "
                 f"len={info.get('orig_len')}->{info.get('final_len')}",
                 info,
                 r_ps["duration_s"],

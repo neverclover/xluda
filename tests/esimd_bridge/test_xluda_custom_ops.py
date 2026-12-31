@@ -8,6 +8,7 @@ _WORKTREE_PYTHON = Path(__file__).resolve().parents[2] / "python"
 sys.path.insert(0, str(_WORKTREE_PYTHON))
 
 import torch
+import torch.nn.functional as F
 
 _expected_pkg_init = (_WORKTREE_PYTHON / "cuda_a770" / "__init__.py").resolve()
 _cached_pkg = sys.modules.get("cuda_a770")
@@ -18,6 +19,44 @@ if _cached_pkg is not None:
             sys.modules.pop(_name, None)
 
 from cuda_a770 import ops
+from cuda_a770.shims import esimd_l0
+
+
+def _paged_decode_reference(q, k_cache, v_cache, indptr, indices, last_page_len, page_size, layout, scale):
+    # Independent page-by-page reference using explicit block indices on CPU.
+    layout = layout.upper()
+    scale_f = (q.shape[-1] ** -0.5) if scale <= 0 else scale
+    ip = [int(v) for v in indptr.detach().cpu().reshape(-1).tolist()]
+    idx = [int(v) for v in indices.detach().cpu().reshape(-1).tolist()]
+    lpl = [int(v) for v in last_page_len.detach().cpu().reshape(-1).tolist()]
+    hq, d = int(q.shape[1]), int(q.shape[2])
+    hkv = int(k_cache.shape[2] if layout == "NHD" else k_cache.shape[1])
+    group = hq // hkv
+    outs = []
+    for b in range(len(ip) - 1):
+        pages = idx[ip[b]:ip[b + 1]]
+        length = (len(pages) - 1) * page_size + lpl[b] if pages else 0
+        if length <= 0:
+            outs.append(torch.zeros((hq, d), dtype=torch.float32))
+            continue
+        ks, vs = [], []
+        for p in pages:
+            kb = k_cache[p].detach().cpu().float()
+            vb = v_cache[p].detach().cpu().float()
+            if layout == "NHD":
+                ks.append(kb.permute(1, 0, 2))
+                vs.append(vb.permute(1, 0, 2))
+            else:
+                ks.append(kb)
+                vs.append(vb)
+        k_all = torch.cat(ks, dim=1)[:, :length, :]
+        v_all = torch.cat(vs, dim=1)[:, :length, :]
+        qb = q[b].detach().cpu().float().view(hkv, group, d)
+        scores = torch.einsum("hgd,hld->ghl", qb, k_all) * scale_f
+        probs = torch.softmax(scores, dim=-1)
+        ob = torch.einsum("ghl,hld->hgd", probs, v_all).reshape(hq, d)
+        outs.append(ob)
+    return torch.stack(outs, dim=0).to(q.dtype).to(q.device)
 
 
 def _rope_reference(x, positions, interleave, scale, theta):
@@ -173,6 +212,10 @@ class TestXludaCustomOps(unittest.TestCase):
             "xluda::rmsnorm": [],
             "xluda::rope_packed": [],
             "xluda::kv_append_paged": ["k_cache", "v_cache"],
+            "xluda::layernorm": [],
+            "xluda::softmax": [],
+            "xluda::linear": [],
+            "xluda::paged_decode": [],
         }
         summary = ops.get_ops_summary()
         self.assertCountEqual(summary["ops"], writes)
@@ -200,6 +243,22 @@ class TestXludaCustomOps(unittest.TestCase):
             self.assertEqual(after.shape, lengths.shape)
             self.assertEqual(after.dtype, torch.int32)
             self.assertEqual(after.device, lengths.device)
+            w1 = q.new_empty((64,))
+            b1 = q.new_empty((64,))
+            ln = torch.ops.xluda.layernorm(q, w1, b1)
+            sm = torch.ops.xluda.softmax(q, -1)
+            wlin = q.new_empty((32, 64))
+            lin = torch.ops.xluda.linear(q, wlin)
+            qp = q.new_empty((2, 4, 32))
+            kcp, vcp = (q.new_empty((7, 4, 2, 32)) for _ in range(2))
+            pd = torch.ops.xluda.paged_decode(qp, kcp, vcp, indptr, lengths.int(), lengths.int())
+            for out, shape, dt in (
+                (ln, q.shape, q.dtype), (sm, q.shape, q.dtype),
+                (lin, (6, 4, 32), q.dtype), (pd, qp.shape, q.dtype),
+            ):
+                self.assertEqual(out.shape, shape)
+                self.assertEqual(out.dtype, dt)
+                self.assertEqual(out.device, q.device)
 
     def test_noncontiguous_fallback(self):
         # Both the transposed leading axes and the strided columns survive slicing.
@@ -239,6 +298,130 @@ class TestXludaCustomOps(unittest.TestCase):
                 result = torch.ops.xluda.rope_packed(q, k, indptr, offset, interleave)
                 for src, out in zip((q, k), result):
                     self._check(out, _rope_reference(src, positions, interleave, 1.0, 10000.0))
+
+    def test_layernorm(self):
+        eps = 1e-5
+        cases = [
+            (torch.float16, (7, 1024), True, True),
+            (torch.float16, (4, 768), True, False),
+            (torch.float16, (4, 512), False, False),
+            (torch.bfloat16, (5, 512), True, True),
+            (torch.bfloat16, (5, 512), True, False),
+            (torch.bfloat16, (5, 512), False, True),
+            (torch.bfloat16, (5, 2048), False, False),
+            (torch.float32, (3, 256), True, True),
+            (torch.float32, (3, 1024), False, False),
+        ]
+        for dtype, shape, has_w, has_b in cases:
+            with self.subTest(dtype=dtype, shape=shape, hw=has_w, hb=has_b):
+                cols = shape[-1]
+                x = self._input(shape, dtype)
+                w = self._input((cols,), dtype) if has_w else None
+                b = self._input((cols,), dtype) if has_b else None
+                ref = F.layer_norm(x.float(), (cols,), w.float() if w is not None else None,
+                                   b.float() if b is not None else None, eps)
+                got = torch.ops.xluda.layernorm(x, w, b, eps)
+                lim = 1e-4 if dtype == torch.float32 else (2e-2 if dtype == torch.float16 else 4e-2)
+                self.assertEqual(got.dtype, dtype)
+                self.assertEqual(tuple(got.shape), shape)
+                torch.testing.assert_close(got.float(), ref, rtol=0, atol=lim)
+
+        x = self._input((16, 64)).t()
+        got_nc = torch.ops.xluda.layernorm(x, None, None, eps)
+        torch.testing.assert_close(got_nc.float(), F.layer_norm(x.float(), (x.shape[-1],), None, None, eps), rtol=0, atol=2e-2)
+        xc = self._input((4, 60), torch.bfloat16)
+        wc = self._input((60,), torch.bfloat16)
+        got_c = torch.ops.xluda.layernorm(xc, wc, None, eps)
+        torch.testing.assert_close(got_c.float(), F.layer_norm(xc.float(), (60,), wc.float(), None, eps), rtol=0, atol=4e-2)
+
+        if self.device == "xpu":
+            cx = torch.randn(4, 1024, dtype=torch.float16)
+            cw = torch.ones(1024, dtype=torch.float16)
+            self.assertIsNone(esimd_l0.try_layernorm(cx, cw))
+
+    def test_softmax(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            lim = 3e-3 if dtype == torch.float16 else 1.5e-2
+            for shape, dim in (
+                ((13, 100), -1), ((13, 512), -1), ((13, 1000), 1),
+                ((16, 64), 0), ((4, 37), -1), ((11, 1500), -1),
+            ):
+                with self.subTest(dtype=dtype, shape=shape, dim=dim):
+                    x = self._input(shape, dtype) * 3.0
+                    ref = F.softmax(x.float(), dim=dim)
+                    got = torch.ops.xluda.softmax(x, dim)
+                    self.assertEqual(got.dtype, dtype)
+                    torch.testing.assert_close(got.float(), ref, rtol=0, atol=lim)
+        x_nc = self._input((32, 64)).t()
+        got = torch.ops.xluda.softmax(x_nc, -1)
+        torch.testing.assert_close(got.float(), F.softmax(x_nc.float(), dim=-1), rtol=0, atol=3e-3)
+        if self.device == "xpu":
+            self.assertIsNone(esimd_l0.try_softmax(torch.randn(8, 64, dtype=torch.float16), -1))
+
+    def test_linear(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for b_rows in (1, 3, 6):
+                with self.subTest(dtype=dtype, b=b_rows):
+                    w = self._input((1024, 512), dtype) * 0.05
+                    x = self._input((b_rows, 512), dtype)
+                    ref = F.linear(x.float(), w.float())
+                    got = torch.ops.xluda.linear(x, w)
+                    self.assertEqual(tuple(got.shape), (b_rows, 1024))
+                    self.assertEqual(got.dtype, dtype)
+                    lim = 1e-4 if dtype == torch.float32 else 2e-2
+                    torch.testing.assert_close(got.float(), ref, rtol=2e-2, atol=lim)
+
+        w = self._input((768, 256), torch.float16) * 0.05
+        x1 = self._input((256,), torch.float16)
+        got1 = torch.ops.xluda.linear(x1, w)
+        self.assertEqual(tuple(got1.shape), (768,))
+        torch.testing.assert_close(got1.float(), F.linear(x1.float(), w.float()), rtol=2e-2, atol=2e-2)
+        xnc = self._input((256, 4), torch.float16).t()
+        got_nc = torch.ops.xluda.linear(xnc, w)
+        torch.testing.assert_close(got_nc.float(), F.linear(xnc.float(), w.float()), rtol=2e-2, atol=2e-2)
+        if self.device == "xpu":
+            self.assertIsNone(esimd_l0.try_gemv(torch.randn(64, 128, dtype=torch.float16), torch.randn(128, dtype=torch.float16)))
+
+    def test_paged_decode(self):
+        page_size = 16
+        indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
+        indices = torch.tensor([3, 1, 5], dtype=torch.int32)
+        lpl = torch.tensor([11, 5], dtype=torch.int32)
+        for layout in ("NHD", "HND"):
+            for hq, hkv in ((2, 2), (4, 2)):
+                with self.subTest(layout=layout, hq=hq, hkv=hkv):
+                    d = 64
+                    kshape = (7, page_size, hkv, d) if layout == "NHD" else (7, hkv, page_size, d)
+                    kc = self._input(kshape, torch.float16)
+                    vc = self._input(kshape, torch.float16)
+                    q = self._input((2, hq, d), torch.float16)
+                    for meta_dev in ("cpu", self.device):
+                        ip_d, ix_d, lp_d = [t.to(meta_dev) for t in (indptr, indices, lpl)]
+                        got = torch.ops.xluda.paged_decode(q, kc, vc, ip_d, ix_d, lp_d, page_size, layout, 0.0)
+                        ref = _paged_decode_reference(q, kc, vc, indptr, indices, lpl, page_size, layout, 0.0)
+                        self.assertEqual(tuple(got.shape), (2, hq, d))
+                        self.assertEqual(got.dtype, torch.float16)
+                        torch.testing.assert_close(got.float(), ref.float(), rtol=0, atol=3e-3)
+                    qb, kcb, vcb = q.bfloat16(), kc.bfloat16(), vc.bfloat16()
+                    got_b = torch.ops.xluda.paged_decode(qb, kcb, vcb, indptr, indices, lpl, page_size, layout, 0.0)
+                    ref_b = _paged_decode_reference(qb, kcb, vcb, indptr, indices, lpl, page_size, layout, 0.0)
+                    torch.testing.assert_close(got_b.float(), ref_b.float(), rtol=0, atol=2e-2)
+
+    def test_new_ops_compile_eager(self):
+        x = self._input((4, 1024), torch.float16)
+        w = self._input((1024,), torch.float16)
+        b = self._input((1024,), torch.float16)
+        wl = self._input((512, 1024), torch.float16) * 0.05
+
+        def fn(t, wt, bt, wlt):
+            a = torch.ops.xluda.layernorm(t, wt, bt, 1e-5)
+            s = torch.ops.xluda.softmax(a, -1)
+            return torch.ops.xluda.linear(s, wlt)
+
+        expected = fn(x, w, b, wl)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        got = compiled(x, w, b, wl)
+        self._check(got, expected, exact=True)
 
     def test_kv_ten_tokens_padded_cache(self):
         # Positions 3..12 span four logical pages. Include the unused 16 columns
