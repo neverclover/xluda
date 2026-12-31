@@ -12,7 +12,7 @@
 
 | Layer | Purpose | Implementation |
 | :--- | :--- | :--- |
-| **Layer A (Native C++ DLLs)** | Drop-in Windows CUDA 11/12/13 runtime & math DLLs (`13` public CUDA/NVML DLLs + `2` internal core DLLs = `15` distinct DLL images, plus `15` version aliases = `30` DLLs and `2` EXEs deployed) | Level Zero (8-slot in-order ring-batch stream engine, 512 KB pinned staging, pre-recorded command-list replay for pure GPU CUDA Graphs with module/kernel lifetime retention, **monotonic generation events** for cross-stream/cross-process event safety, **canonical low-VA VMM device allocator** for `cuMemAlloc`/`cudaMalloc`, strict handle & primary-context reset/release semantics, physical-memory `cuMemGetInfo`) + Intel oneAPI SYCL (`oneMKL`, `oneDNN`) + PTX→OpenCL→`ocloc64.dll` JIT with SHA-256 `.a770bin` disk caching + **offline Clang CUDA C++→NVPTX frontend in `nvrtc64_120_0.dll`** + live Intel IGCL (`ControlLib.dll`) `nvml.dll`/`nvidia-smi.exe` telemetry |
+| **Layer A (Native C++ DLLs)** | Drop-in Windows CUDA 11/12/13 runtime & math DLLs (`15` Layer A distinct DLL images + `15` version aliases = `30` Layer A DLLs, plus `cuda_a770_layerb_l0.dll` and `cuda_a770_esimd.dll` = `32` runtime DLLs; `nvidia-smi.exe` / `cuda-a770-run.exe` launchers deployed) | Level Zero (8-slot in-order ring-batch stream engine, 512 KB pinned staging, pre-recorded command-list replay for pure GPU CUDA Graphs with module/kernel lifetime retention, **monotonic generation events** for cross-stream/cross-process event safety, **canonical low-VA VMM device allocator** for `cuMemAlloc`/`cudaMalloc`, strict handle & primary-context reset/release semantics, physical-memory `cuMemGetInfo`) + Intel oneAPI SYCL (`oneMKL`, `oneDNN`) + PTX→OpenCL→`ocloc64.dll` JIT with SHA-256 `.a770bin` disk caching + **offline Clang CUDA C++→NVPTX frontend in `nvrtc64_120_0.dll`** + live Intel IGCL (`ControlLib.dll`) `nvml.dll`/`nvidia-smi.exe` telemetry |
 | **Layer B (Python Hook & Shims + Native L0 Launcher)** | Transparent `torch.cuda` → `torch.xpu` redirection + API-subset shims for CUDA-only AI libraries (`22` top-level package roots / `74` intercepted dotted module paths in `_INTERCEPT_MAP`, plus `triton` wrapping and `pynvml`; clean `disable()` rollback) | `cuda_a770.hook` + GPU-resident XPU / Triton-XPU shims + **self-written DG2 ESIMD / Aurex kernels dispatched through `cuda_a770_layerb_l0.dll`** (pure MSVC Level Zero launcher appended directly to PyTorch XPU's current stream, with automatic pure-Python ctypes L0 fallback). Hooks cover `sageattention`, `spas_sage_attn`, `flash_attn` 2/3, `flashinfer`, `xformers`, `torch._scaled_mm` FP8, `transformer_engine`, `bitsandbytes`, `awq_ext`, `gptq_marlin`, `nunchaku`, `causal_conv1d`, `mamba_ssm`, `fla`, `liger_kernel`, `apex`, `nvdiffrast`, `gsplat`, `MultiScaleDeformableAttention`, `torch_scatter`, `triton`, `pynvml` |
 
 ---
@@ -154,8 +154,16 @@ Remove-Item Env:CUDA_A770_COMFY_DIR, Env:PYTHONDONTWRITEBYTECODE
 
 # Standalone unit & native suites (run in an environment with torch XPU available)
 python -m unittest tests.esimd_bridge.test_layerb_native_l0 -v     # 7/7 (3 pure unit + 4 on-device)
+python -m unittest tests.runtime_reliability.test_memory_and_events -v  # 3/3 low-VA VMM & cross-process event no-deadlock
 & ".\build\bin\Release\test_graph_replay.exe" --bin-dir ".\build\bin\Release"
 ```
+
+---
+
+## Project State & Roadmap
+
+- **[`PROJECT_STATE.md`](PROJECT_STATE.md)** — full long-term context snapshot: verified code anchor and toolchain versions, official scorecards and measured metrics, module-to-file ownership map, current capability boundaries, audited non-bugs (e.g. `NVML` compatibility driver version and VMM attribute gating), and build/deploy/rollback recipes.
+- **[`ROADMAP.md`](ROADMAP.md)** — phased development plan toward a commercial `sm_86` v1.0: `mma.sync`→XMX `dpas` and CC-bypass retirement, ESIMD GEMM/GDN/MoE/paged-prefill kernels with ISA-level tuning, Level Zero graph capture 2.0 and low-VA stream-ordered VMM, MoE expert streaming for running large quantized models on 16 GB VRAM, and packaging/ABI/CI release gates.
 
 ---
 
