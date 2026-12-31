@@ -214,7 +214,13 @@ def main():
         ("silu_mul_f16", "silu_and_mul_f16.cpp", "silu_and_mul_f16", 4),
         ("gelu_mul_f16", "gelu_and_mul_f16.cpp", "gelu_and_mul_f16", 4),
         ("rope_packed_f16", "rope_packed_f16.cpp", "rope_packed_f16", 16),
+        ("kv_append_f16", "kv_append_paged_f16.cpp", "kv_append_paged_f16", 21),
     ]
+    only = set()
+    if "--only" in sys.argv:
+        i = sys.argv.index("--only")
+        if i + 1 < len(sys.argv):
+            only = {s.strip() for s in sys.argv[i + 1].split(",") if s.strip()}
     manifest_path = OUT_DIR / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
     manifest.setdefault("kernels", {})
@@ -222,6 +228,8 @@ def main():
 
     all_ok = True
     for tag, src_name, out_stem, n_args in targets:
+        if only and tag not in only and out_stem not in only:
+            continue
         info = build_target(tag, src_name, out_stem, n_args)
         if not info:
             all_ok = False

@@ -158,6 +158,13 @@
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS19RopePackedF16Kernel",
       "num_args": 16
+    },
+    "kv_append_paged_f16.zebin": {
+      "sha256": "70fe3fc0b89abc8cc906f2b135be0bfa76f42f977d280965f7722267ea487b9b",
+      "bytes": 15992,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS22KvAppendPagedF16Kernel",
+      "num_args": 21
     }
   },
   "custom_kernel_sources": "src/esimd_kernels (XLUDA paged decode ESIMD; math reference Aurex MIT, scripts/build_esimd_kernels.py)"

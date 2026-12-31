@@ -87,6 +87,7 @@ _KERNEL_SPECS = {
     "gelu_and_mul_f16": _KernelSpec("gelu_and_mul_f16", 64, ("pp" + "ii")),
     "rope_packed_f16": _KernelSpec("rope_packed_f16", 64, "ppppppp" + "iiiiiiiii"),
     "sdpa_decode_f16_o1_d128_s4_aligned": _KernelSpec("sdpa_decode_f16_o1_d128_s4_aligned", 128, "pppp" + "iiii" + "f"),
+    "kv_append_paged_f16": _KernelSpec("kv_append_paged_f16", 64, "ppppppp" + "i" * 14),
 }
 
 _KIND_TO_NAME = {"p": "ptr", "i": "i32", "f": "f32"}
@@ -1148,4 +1149,71 @@ def try_flash_attn_kvcache_paged(q_eff, k_cache, v_cache, block_table, seq_lens_
         return out if ok else None
     except Exception as e:
         _note_exception("try_flash_attn_kvcache_paged", e)
+        return None
+
+
+def try_kv_append_paged(k_cache, v_cache, k_new, v_new, block_table, seq_lens_gpu, sk_new: int):
+    """Single-launch paged KV append into NHD [num_pages, page_size, H_kv, D] caches.
+
+    Writes k_new/v_new at positions cache_seqlens[b] + [0, sk_new) via block_table and returns
+    an int32 [B] tensor holding cache_seqlens[b] + sk_new on device (zero host sync). Returns None
+    on guard/launch failure; the write itself is idempotent so fallback is always safe.
+    """
+    try:
+        import torch
+        if k_cache.dtype != torch.float16 or v_cache.dtype != torch.float16:
+            return None
+        if (k_cache.requires_grad or v_cache.requires_grad or k_new.requires_grad or v_new.requires_grad):
+            return None
+        if k_cache.ndim != 4 or v_cache.shape != k_cache.shape or v_cache.dtype != torch.float16:
+            return None
+        if k_new.ndim != 4 or v_new.ndim != 4 or v_new.shape != k_new.shape:
+            return None
+        ps = int(k_cache.shape[1])
+        npg = int(k_cache.shape[0])
+        _, ps_n, hkv, d = (int(v) for v in k_cache.shape)
+        b = int(k_new.shape[0])
+        if ps <= 0 or npg <= 0 or ps_n != ps or d <= 0 or hkv <= 0 or b <= 0:
+            return None
+        if int(k_new.shape[1]) != int(sk_new) or sk_new <= 0 or int(k_new.shape[2]) != hkv or int(k_new.shape[3]) != d:
+            return None
+        if block_table.ndim != 2 or int(block_table.shape[0]) != b:
+            return None
+        if block_table.dtype not in (torch.int32, torch.int64):
+            return None
+        if seq_lens_gpu.ndim != 1 or int(seq_lens_gpu.numel()) != b or seq_lens_gpu.dtype not in (torch.int32, torch.int64):
+            return None
+        dev = k_cache.device
+        if dev.type != "xpu" or v_cache.device != dev or k_new.device != dev or v_new.device != dev:
+            return None
+        if block_table.device != dev or seq_lens_gpu.device != dev:
+            return None
+        strides = tuple(int(s) for s in k_cache.stride())
+        if v_cache.stride() != k_cache.stride() or any(s < 0 or s >= (1 << 31) for s in strides):
+            return None
+        if int(block_table.stride(1)) != 1:
+            return None
+        bt_s0 = int(block_table.stride(0))
+        bt_cols = int(block_table.shape[1])
+        if bt_s0 < 0 or bt_s0 >= (1 << 31) or bt_cols <= 0 or bt_cols >= (1 << 31):
+            return None
+        seq_c = seq_lens_gpu.contiguous()
+        seq_s0 = int(seq_c.stride(0))
+        if seq_s0 < 0 or seq_s0 >= (1 << 31):
+            return None
+        k_src = k_new if k_new.dtype == torch.float16 and k_new.is_contiguous() else k_new.to(torch.float16).contiguous()
+        v_src = v_new if v_new.dtype == torch.float16 and v_new.is_contiguous() else v_new.to(torch.float16).contiguous()
+        seq_after = torch.empty((b,), dtype=torch.int32, device=dev)
+        ok = _launch("kv_append_paged_f16", b * int(sk_new) * hkv, (
+            int(k_cache.data_ptr()), int(v_cache.data_ptr()), int(k_src.data_ptr()), int(v_src.data_ptr()),
+            int(block_table.data_ptr()), int(seq_c.data_ptr()), int(seq_after.data_ptr()),
+            int(ps), int(hkv), int(d), int(sk_new),
+            strides[0], strides[1], strides[2], strides[3],
+            bt_s0, seq_s0, bt_cols, npg,
+            1 if block_table.dtype == torch.int64 else 0,
+            1 if seq_c.dtype == torch.int64 else 0,
+        ), int(k_cache.data_ptr()), torch)
+        return seq_after if ok else None
+    except Exception as e:
+        _note_exception("try_kv_append_paged", e)
         return None

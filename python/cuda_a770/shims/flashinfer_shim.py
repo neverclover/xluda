@@ -344,6 +344,70 @@ def single_decode_with_kv_cache(
 # ---------------------------------------------------------------------------
 
 
+def _tensor_meta_tag(t: torch.Tensor) -> Tuple[Any, ...]:
+    return (
+        int(t.data_ptr()),
+        int(t._version),
+        tuple(int(x) for x in t.shape),
+        tuple(int(x) for x in t.stride()),
+        str(t.dtype),
+    )
+
+
+def _cached_paged_meta(
+    owner: Any,
+    kv_indptr: torch.Tensor,
+    lpl: torch.Tensor,
+    page_size: int,
+    qo_indptr: Optional[torch.Tensor] = None,
+) -> Optional[Dict[str, Any]]:
+    if getattr(owner, "use_cuda_graph", False):
+        return None
+    key = (
+        _tensor_meta_tag(kv_indptr),
+        _tensor_meta_tag(lpl),
+        int(page_size),
+        _tensor_meta_tag(qo_indptr) if qo_indptr is not None else None,
+    )
+    cache = getattr(owner, "_meta_cache", None)
+    if cache is None:
+        cache = {}
+        owner._meta_cache = cache
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    kv_ip_l = kv_indptr.detach().to(device="cpu", dtype=torch.long).tolist()
+    lpl_l = lpl.detach().to(device="cpu", dtype=torch.long).tolist()
+    bsz = max(0, len(kv_ip_l) - 1)
+    kv_lens: List[int] = []
+    num_pages_l: List[int] = []
+    for i in range(bsz):
+        npg = max(0, int(kv_ip_l[i + 1]) - int(kv_ip_l[i]))
+        num_pages_l.append(npg)
+        lp = int(lpl_l[i]) if i < len(lpl_l) else int(page_size)
+        kv_lens.append(max(0, (npg - 1) * int(page_size) + lp) if npg > 0 else 0)
+    max_pages = max(num_pages_l) if num_pages_l else 0
+    max_sk = max(kv_lens) if kv_lens else 0
+    out: Dict[str, Any] = {
+        "bsz": bsz,
+        "kv_lens": kv_lens,
+        "max_pages": int(max_pages),
+        "max_sk": int(max_sk),
+    }
+    if qo_indptr is not None:
+        qo_l = [int(x) for x in qo_indptr.detach().to(device="cpu", dtype=torch.long).tolist()]
+        q_lens = [max(0, qo_l[i + 1] - qo_l[i]) for i in range(max(0, len(qo_l) - 1))]
+        out["qo_ip"] = qo_l
+        out["q_lens"] = q_lens
+        out["bsz_q"] = max(0, len(qo_l) - 1)
+    if len(cache) >= 16:
+        cache.clear()
+    cache[key] = out
+    return out
+
+
+
+
 def _gather_paged_kv_for_batch(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -353,6 +417,8 @@ def _gather_paged_kv_for_batch(
     page_size: int,
     kv_layout: str,
     device: torch.device,
+    max_pages_hint: Optional[int] = None,
+    max_sk_hint: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Vectorized GPU gather of paged KV cache into ``[B, H_kv, max_sk, D]``."""
     ip = indptr.to(device=device, dtype=torch.long)
@@ -362,8 +428,12 @@ def _gather_paged_kv_for_batch(
     bsz = ip.shape[0] - 1
     num_pages = (ip[1:] - ip[:-1]).clamp(min=0)
     seq_lens = torch.where(num_pages > 0, (num_pages - 1) * page_size + lpl, torch.zeros_like(num_pages))
-    max_pages = int(num_pages.max().item()) if bsz > 0 else 0
-    max_sk = int(seq_lens.max().item()) if bsz > 0 else 0
+    if max_pages_hint is not None and max_sk_hint is not None:
+        max_pages = int(max_pages_hint)
+        max_sk = int(max_sk_hint)
+    else:
+        max_pages = int(num_pages.max().item()) if bsz > 0 else 0
+        max_sk = int(seq_lens.max().item()) if bsz > 0 else 0
 
     if kv_layout == "NHD":
         h_kv = k_cache.shape[2]
@@ -374,7 +444,7 @@ def _gather_paged_kv_for_batch(
         d_k = k_cache.shape[3]
         d_v = v_cache.shape[3]
 
-    if bsz == 0 or max_pages == 0 or max_sk == 0 or idx.numel() == 0:
+    if bsz == 0 or max_pages <= 0 or max_sk <= 0 or idx.numel() == 0:
         return (
             k_cache.new_zeros((bsz, h_kv, 0, d_k)),
             v_cache.new_zeros((bsz, h_kv, 0, d_v)),
@@ -599,6 +669,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self.kv_layout = _validate_kv_layout(kv_layout)
         self.use_cuda_graph = use_cuda_graph
         self._plan: Optional[Dict[str, Any]] = None
+        self._meta_cache: Dict[Any, Any] = {}
 
     def reset_workspace_buffer(
         self,
@@ -633,12 +704,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
         kv_data_type: Optional[torch.dtype] = None,
         **kwargs: Any,
     ) -> None:
-        del packed_custom_mask, allow_fp16_qk_reduction, q_data_type, kv_data_type, kwargs
+        del allow_fp16_qk_reduction, q_data_type, kv_data_type, kwargs
         self._plan = {
             "qo_indptr": qo_indptr,
             "paged_kv_indptr": paged_kv_indptr,
             "paged_kv_indices": paged_kv_indices,
             "paged_kv_last_page_len": paged_kv_last_page_len,
+            "packed_custom_mask": packed_custom_mask,
             "num_qo_heads": int(num_qo_heads),
             "num_kv_heads": int(num_kv_heads),
             "head_dim_qk": int(head_dim_qk),
@@ -684,8 +756,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
         page_size = p["page_size"]
         device = q.device
 
+        meta = _cached_paged_meta(
+            self, p["paged_kv_indptr"], p["paged_kv_last_page_len"], page_size, p["qo_indptr"]
+        )
+        max_pages_hint = meta["max_pages"] if meta is not None else None
+        max_sk_hint = meta["max_sk"] if meta is not None else None
         # Vectorized GPU gather across all sequences in the batch
-        k_seq, v_seq, seq_lens, _ = _gather_paged_kv_for_batch(
+        k_seq, v_seq, seq_lens, max_sk_g = _gather_paged_kv_for_batch(
             k_cache,
             v_cache,
             p["paged_kv_indptr"],
@@ -694,35 +771,98 @@ class BatchPrefillWithPagedKVCacheWrapper:
             page_size,
             self.kv_layout,
             device,
+            max_pages_hint=max_pages_hint,
+            max_sk_hint=max_sk_hint,
         )
+        max_sk_eff = int(meta["max_sk"]) if meta is not None else int(max_sk_g)
 
-        qo_ip = p["qo_indptr"].tolist()
-        kv_lens = seq_lens.tolist()
-        bsz = len(qo_ip) - 1
-        q_lens = [int(qo_ip[i + 1] - qo_ip[i]) for i in range(bsz)]
+        custom_mask = p.get("custom_mask")
+        packed_mask = p.get("packed_custom_mask")
+        if packed_mask is not None and custom_mask is None:
+            raise ValueError(
+                "XLUDA flashinfer shim does not support packed_custom_mask; pass dense custom_mask instead"
+            )
 
-        # Fast batched path for uniform q_len and uniform kv_len
+        meta_qo_ok = (
+            meta is not None
+            and int(meta.get("bsz_q", -1)) == len(p["qo_indptr"]) - 1
+            and int(meta["bsz"]) == int(k_seq.shape[0])
+        )
+        if meta_qo_ok:
+            qo_ip = meta["qo_ip"]
+            kv_lens = meta["kv_lens"]
+            q_lens = meta["q_lens"]
+            bsz = int(meta["bsz"])
+        else:
+            qo_ip = [int(x) for x in p["qo_indptr"].tolist()]
+            kv_lens = [int(x) for x in seq_lens.tolist()]
+            bsz = int(k_seq.shape[0])
+            q_lens = [max(0, int(qo_ip[i + 1]) - int(qo_ip[i])) for i in range(min(bsz, len(qo_ip) - 1))]
+
+        pos_upper = pos_eff.upper() if pos_eff else "NONE"
         if (
             bsz > 1
-            and p["custom_mask"] is None
-            and (not pos_eff or pos_eff.upper() == "NONE")
+            and len(q_lens) == bsz
+            and len(kv_lens) == bsz
+            and custom_mask is None
+            and packed_mask is None
+            and pos_upper in ("NONE", "ROPE_LLAMA")
             and len(set(q_lens)) == 1
-            and len(set(kv_lens)) == 1
             and q_lens[0] > 0
-            and kv_lens[0] > 0
+            and min(kv_lens) > 0
+            and max_sk_eff > 0
         ):
             sq = q_lens[0]
+            sk_cols = int(k_seq.shape[2])
             hq, d_q = q.shape[1], q.shape[2]
             d_v = v_seq.shape[-1]
-            qt = q.view(bsz, sq, hq, d_q).transpose(1, 2)
+            k_bhsd = k_seq
+            v_bhsd = v_seq
+            q_flat = q
+            if pos_upper == "ROPE_LLAMA":
+                rs = 1.0 if r_scale is None else float(r_scale)
+                rt = 1e4 if r_theta is None else float(r_theta)
+                off_q = (seq_lens - sq).clamp(min=0).to(dtype=torch.long)
+                q_flat = _apply_single_rope(
+                    q, p["qo_indptr"], off_q, rope_scale=rs, rope_theta=rt
+                )
+                h_kv_k = k_seq.shape[1]
+                indptr_k = torch.arange(
+                    0, (bsz + 1) * sk_cols, sk_cols, device=device, dtype=torch.long
+                )
+                k_nhd_flat = k_seq.transpose(1, 2).reshape(bsz * sk_cols, h_kv_k, d_v)
+                k_rope = _apply_single_rope(
+                    k_nhd_flat, indptr_k, 0, rope_scale=rs, rope_theta=rt
+                )
+                k_bhsd = k_rope.reshape(bsz, sk_cols, h_kv_k, d_v).transpose(1, 2)
+
+            qt = q_flat.reshape(bsz, sq, hq, d_q).transpose(1, 2)
+            cm_b = None
+            causal_arg = causal_eff
+            win_arg = win_eff
+            if len(set(kv_lens)) != 1:
+                col = torch.arange(sk_cols, device=device, dtype=torch.long).view(1, 1, 1, sk_cols)
+                row = torch.arange(sq, device=device, dtype=torch.long).view(1, 1, sq, 1)
+                kv_t = seq_lens.to(device=device, dtype=torch.long).view(bsz, 1, 1, 1)
+                diff = col - (row + (kv_t - sq))
+                m = col < kv_t
+                if causal_eff:
+                    m = m & (diff <= 0)
+                if win_eff >= 0:
+                    m = m & (diff >= -win_eff)
+                cm_b = m
+                causal_arg = False
+                win_arg = -1
+
             res = _core_attention_bhsd(
                 qt,
-                k_seq.to(qt.dtype),
-                v_seq.to(qt.dtype),
-                causal=causal_eff,
+                k_bhsd.to(qt.dtype),
+                v_bhsd.to(qt.dtype),
+                causal=causal_arg,
                 sm_scale=scale_eff,
-                window_left=win_eff,
+                window_left=win_arg,
                 logits_soft_cap=cap_eff,
+                custom_mask=cm_b,
                 return_lse=return_lse,
             )
             if return_lse:
@@ -733,11 +873,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             return res.transpose(1, 2).reshape(bsz * sq, hq, d_v).contiguous()
 
+        cm_t = custom_mask if isinstance(custom_mask, torch.Tensor) else None
         outs: List[torch.Tensor] = []
         lses: List[torch.Tensor] = []
-        for i in range(bsz):
+        for i in range(min(bsz, len(qo_ip) - 1, int(k_seq.shape[0]))):
             qs, qe = int(qo_ip[i]), int(qo_ip[i + 1])
-            if qe <= qs:
+            if qe <= qs or i >= len(kv_lens):
                 continue
             sk_i = int(kv_lens[i])
             qi = q[qs:qe]
@@ -749,10 +890,17 @@ class BatchPrefillWithPagedKVCacheWrapper:
             else:
                 ki_in = ki
                 vi_in = vi
+            cm_i = None
+            if cm_t is not None:
+                if cm_t.ndim == 2:
+                    cm_i = cm_t[qs:qe, :sk_i]
+                elif cm_t.ndim == 4 and i < int(cm_t.shape[0]):
+                    cm_i = cm_t[i][..., :sk_i]
             res = single_prefill_with_kv_cache(
                 qi,
                 ki_in,
                 vi_in,
+                custom_mask=cm_i,
                 causal=causal_eff,
                 kv_layout=self.kv_layout,
                 pos_encoding_mode=pos_eff,
@@ -792,6 +940,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self.kv_layout = _validate_kv_layout(kv_layout)
         self.use_cuda_graph = use_cuda_graph
         self._plan: Optional[Dict[str, Any]] = None
+        self._meta_cache: Dict[Any, Any] = {}
 
     def reset_workspace_buffer(
         self,
@@ -898,6 +1047,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     pd_out = pd_out * v_mul_pd
                 return pd_out
 
+        meta_d = _cached_paged_meta(self, p["indptr"], p["last_page_len"], p["page_size"])
         k_seq, v_seq, seq_lens, max_sk = _gather_paged_kv_for_batch(
             k_cache,
             v_cache,
@@ -907,6 +1057,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
             p["page_size"],
             self.kv_layout,
             device,
+            max_pages_hint=meta_d["max_pages"] if meta_d is not None else None,
+            max_sk_hint=meta_d["max_sk"] if meta_d is not None else None,
         )
 
         if max_sk == 0:
@@ -934,7 +1086,13 @@ class BatchDecodeWithPagedKVCacheWrapper:
             min_col = (seq_lens - 1 - win_eff).view(bsz, 1, 1, 1)
             valid = valid & (col >= min_col)
 
-        uniform_no_win = (win_eff < 0) and bool((seq_lens == max_sk).all().item())
+        if win_eff >= 0:
+            uniform_no_win = False
+        elif meta_d is not None and meta_d["kv_lens"]:
+            kv_l = meta_d["kv_lens"]
+            uniform_no_win = min(kv_l) == max(kv_l)
+        else:
+            uniform_no_win = (win_eff < 0) and bool((seq_lens == max_sk).all().item())
         res = _core_attention_bhsd(
             qt,
             kt,

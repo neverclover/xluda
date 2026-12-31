@@ -622,27 +622,39 @@ def flash_attn_with_kvcache(
             )
 
     # In-place GPU-resident KV cache update
-    if has_new_kv:
-        sk_new = k_eff.shape[1]
-        pos = seqlens_t.unsqueeze(1) + torch.arange(sk_new, device=device, dtype=torch.long).unsqueeze(0)
-        if block_table is None:
-            batch_idx = (
-                cache_batch_idx.to(device=device, dtype=torch.long)
-                if cache_batch_idx is not None
-                else torch.arange(bsz, device=device, dtype=torch.long)
+    seq_after_kv = None
+    if has_new_kv and block_table is not None and cache_batch_idx is None:
+        try:
+            from . import esimd_l0 as _esimd_l0
+            seq_after_kv = _esimd_l0.try_kv_append_paged(
+                k_cache, v_cache, k_eff, v, block_table, seqlens_t, int(k_eff.shape[1])
             )
-            b_idx = batch_idx.unsqueeze(1).expand(bsz, sk_new)
-            k_cache[b_idx, pos] = k_eff.to(k_cache.dtype)
-            v_cache[b_idx, pos] = v.to(v_cache.dtype)
+        except Exception:
+            seq_after_kv = None
+    if has_new_kv:
+        if seq_after_kv is not None:
+            total_seqlens = seq_after_kv
         else:
-            block_size = k_cache.shape[1]
-            bt = block_table.to(device=device, dtype=torch.long)
-            logical_blk = pos // block_size
-            blk_offset = pos % block_size
-            phys_blk = bt.gather(1, logical_blk)
-            k_cache[phys_blk, blk_offset] = k_eff.to(k_cache.dtype)
-            v_cache[phys_blk, blk_offset] = v.to(v_cache.dtype)
-        total_seqlens = seqlens_t + sk_new
+            sk_new = k_eff.shape[1]
+            pos = seqlens_t.unsqueeze(1) + torch.arange(sk_new, device=device, dtype=torch.long).unsqueeze(0)
+            if block_table is None:
+                batch_idx = (
+                    cache_batch_idx.to(device=device, dtype=torch.long)
+                    if cache_batch_idx is not None
+                    else torch.arange(bsz, device=device, dtype=torch.long)
+                )
+                b_idx = batch_idx.unsqueeze(1).expand(bsz, sk_new)
+                k_cache[b_idx, pos] = k_eff.to(k_cache.dtype)
+                v_cache[b_idx, pos] = v.to(v_cache.dtype)
+            else:
+                block_size = k_cache.shape[1]
+                bt = block_table.to(device=device, dtype=torch.long)
+                logical_blk = pos // block_size
+                blk_offset = pos % block_size
+                phys_blk = bt.gather(1, logical_blk)
+                k_cache[phys_blk, blk_offset] = k_eff.to(k_cache.dtype)
+                v_cache[phys_blk, blk_offset] = v.to(v_cache.dtype)
+            total_seqlens = seqlens_t + sk_new
     else:
         total_seqlens = seqlens_t
 
