@@ -70,7 +70,7 @@ def _get_fast_dispatch():
             return _FAST_DISPATCH
         try:
             from .shims import esimd_fastpath_lab
-            _FAST_DISPATCH = esimd_fastpath_lab.FastDispatch(esimd_l0)
+            _FAST_DISPATCH = esimd_fastpath_lab.FastDispatch(esimd_l0, enable_ln_opt=True, enable_gemv_opt=True)
         except Exception:
             _FAST_DISPATCH = None
         _FAST_DISPATCH_TRIED = True

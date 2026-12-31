@@ -221,7 +221,28 @@
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS22KvAppendPagedF16Kernel",
       "num_args": 21
+    },
+    "gemv_bf16_t2b_opt.zebin": {
+      "sha256": "be3113357e1bab70542a18cdce44d393c199f08645503859680ee59defdf09a0",
+      "bytes": 16760,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS17gemv_bf16_t2b_opt",
+      "num_args": 5
+    },
+    "layernorm_f16_t2b_opt_bx16.zebin": {
+      "sha256": "9ce51244d6d4aeffe6bba1b77f9bd56695abb3fdbd2017a8a637e23871b7df29",
+      "bytes": 15808,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS21layernorm_f16_t2b_opt",
+      "num_args": 6
+    },
+    "layernorm_f16_t2b_opt_bx48.zebin": {
+      "sha256": "9ce51244d6d4aeffe6bba1b77f9bd56695abb3fdbd2017a8a637e23871b7df29",
+      "bytes": 15808,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS21layernorm_f16_t2b_opt",
+      "num_args": 6
     }
   },
-  "custom_kernel_sources": "src/esimd_kernels (XLUDA paged decode ESIMD; math reference Aurex MIT, scripts/build_esimd_kernels.py)"
+  "custom_kernel_sources": "src/esimd_kernels (XLUDA custom ESIMD kernels: paged decode, activation/norm, opt BF16 GEMV & FP16 LayerNorm; math reference Aurex MIT, scripts/build_esimd_kernels.py)"
 }

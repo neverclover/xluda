@@ -39,6 +39,13 @@ worktree launcher, retain all 1000 alternating outputs until completion,
 and exercise four concurrent streams, per-op switches, storage isolation
 and column boundaries. Pass enable_ln=False, enable_softmax=False,
 enable_gemv=False or enable_rmsnorm=False to disable an individual method.
+enable_ln_opt and enable_gemv_opt default True, matching esimd_l0.try_layernorm
+and try_gemv default routing so FastDispatch and try_* select the identical stem
+and produce bit-identical outputs for every input (verified in test_esimd_fastpath_lab).
+Pass enable_ln_opt=False / enable_gemv_opt=False to force original stems on this
+instance; launcher env switches CUDA_A770_ESIMD_LN_OPT=0 / CUDA_A770_ESIMD_GEMV_OPT=0
+also override them (read once in esimd_l0 per process). Missed whitelists or failed
+launches fall back to original stems.
 
 The integration benchmark measures host enqueue within the DLL's 32-slot
 ring and also reports 500-call submission and end-to-end wall times.
@@ -78,7 +85,7 @@ class FastDispatch:
     """A per-launcher cache. Create a new instance to change operation switches."""
 
     def __init__(self, esimd_l0_module, *, enable_ln=True, enable_softmax=True,
-                 enable_gemv=True, enable_rmsnorm=True):
+                 enable_gemv=True, enable_rmsnorm=True, enable_ln_opt=True, enable_gemv_opt=True):
         import torch
 
         es = self._es = esimd_l0_module
@@ -108,6 +115,8 @@ class FastDispatch:
             self._sm = enabled and enable_softmax and es._ESIMD_SOFTMAX_ENABLED
             self._linear = enabled and enable_gemv and es._ESIMD_GEMV_ENABLED
             self._rms = enabled and enable_rmsnorm
+            self._ln_opt = self._ln and bool(enable_ln_opt) and getattr(es, "_ESIMD_LN_OPT_ENABLED", False)
+            self._gemv_opt = self._linear and bool(enable_gemv_opt) and getattr(es, "_ESIMD_GEMV_OPT_ENABLED", False)
             lib = es._native_lib() if enabled and es._native_launch_allowed() else None
             self._native = lib.a770_lb_launch if lib is not None else None
 
@@ -212,6 +221,11 @@ class FastDispatch:
                     stem = "layernorm_f32_wg64" if cols <= 512 else "layernorm_f32_wg128"
                 flags = (1 if weight is not None else 0) | (2 if bias is not None else 0)
                 vals = (xp, wp, bp, yp, cols, float(eps), flags)
+            if stem == "layernorm_f16_wb" and self._ln_opt:
+                opt_fn = getattr(self._es, "_layernorm_f16_opt_stem", None)
+                opt_stem = opt_fn(cols, rows) if opt_fn is not None else None
+                if opt_stem is not None and self._submit(opt_stem, rows, vals, dev.index):
+                    return y
             return y if self._submit(stem, rows, vals, dev.index) else None
         except Exception as exc:
             self._es._note_exception("fast_layernorm", exc)
@@ -278,6 +292,12 @@ class FastDispatch:
             wp, xp, yp = weight.data_ptr(), x.data_ptr(), y.data_ptr()
             if not (wp and xp and yp) or (wp | xp | yp) & 15:
                 return None
+            if self._gemv_opt and dt is self._bf and batch == 1:
+                pref_fn = getattr(self._es, "_gemv_bf16_opt_preferred", None)
+                if pref_fn is not None and pref_fn(m, k) and self._submit(
+                    "gemv_bf16_t2b_opt", (m + 3) // 4, (wp, xp, yp, m, k), index,
+                ):
+                    return y
             stem = self._gemv[dt][batch - 1]
             gx = (m + 7) // 8 if dt is self._half else (m + 15) // 16
             vals = (wp, xp, yp, m, k, batch)

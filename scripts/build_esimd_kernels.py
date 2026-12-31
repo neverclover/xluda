@@ -100,13 +100,14 @@ def parse_ze_info(dump_dir):
     return {"grf_count": grfs, "slm_size": slms, "arg_indices": arg_indices, "scratch_sizes": scratch}
 
 
-def build_target(tag, src_name, out_stem, expected_args):
+def build_target(tag, src_name, out_stem, expected_args, out_dir=None):
+    dest_dir = Path(out_dir) if out_dir is not None else OUT_DIR
     src = SRC_DIR / src_name
     work = BUILD_ROOT / f"{tag}_work"
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True, exist_ok=True)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
 
     bc0, bc1, bc2 = work / "step0.bc", work / "step1.bc", work / "step2.bc"
     rc, _ = run_cmd(
@@ -178,7 +179,7 @@ def build_target(tag, src_name, out_stem, expected_args):
         m_spill = re.search(r"Spill memory used\s*=\s*(\d+)", oclog)
         spill_b = int(m_spill.group(1)) if m_spill else 0
 
-        final_zebin = OUT_DIR / f"{out_stem}.zebin"
+        final_zebin = dest_dir / f"{out_stem}.zebin"
         shutil.copyfile(bin_file, final_zebin)
 
         dump_dir = BUILD_ROOT / f"{tag}_disasm"
@@ -215,7 +216,13 @@ def main():
         ("gelu_mul_f16", "gelu_and_mul_f16.cpp", "gelu_and_mul_f16", 4),
         ("rope_packed_f16", "rope_packed_f16.cpp", "rope_packed_f16", 16),
         ("kv_append_f16", "kv_append_paged_f16.cpp", "kv_append_paged_f16", 21),
+        ("gemv_bf16_t2b_opt", "gemv_bf16_opt.cpp", "gemv_bf16_t2b_opt", 5),
     ]
+    # LayerNorm opt shares one compiled .zebin across fixed-group-size bx bucket stems
+    # (group size is bound on the native kernel handle via zeKernelSetGroupSize, not baked in .zebin).
+    ln_fanout_tag, ln_fanout_src, ln_fanout_n = ("layernorm_f16_t2b_opt", "layernorm_f16_opt.cpp", 6)
+    ln_bx_buckets = (16, 48)
+    ln_bucket_stems = [f"layernorm_f16_t2b_opt_bx{b}" for b in ln_bx_buckets]
     only = set()
     if "--only" in sys.argv:
         i = sys.argv.index("--only")
@@ -224,7 +231,7 @@ def main():
     manifest_path = OUT_DIR / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
     manifest.setdefault("kernels", {})
-    manifest["custom_kernel_sources"] = "src/esimd_kernels (XLUDA paged decode ESIMD; math reference Aurex MIT, scripts/build_esimd_kernels.py)"
+    manifest["custom_kernel_sources"] = "src/esimd_kernels (XLUDA custom ESIMD kernels: paged decode, activation/norm, opt BF16 GEMV & FP16 LayerNorm; math reference Aurex MIT, scripts/build_esimd_kernels.py)"
 
     all_ok = True
     for tag, src_name, out_stem, n_args in targets:
@@ -242,6 +249,36 @@ def main():
             "num_args": info["num_args_expected"],
         }
         print(f"[MANIFEST] {out_stem}.zebin sha256={info['sha256']}")
+
+    want_ln = (not only) or (ln_fanout_tag in only) or any(s in only for s in ln_bucket_stems)
+    if want_ln:
+        keep_names = {f"{s}.zebin" for s in ln_bucket_stems} | {f"{ln_fanout_tag}.zebin"}
+        # Remove stale opt LN bucket/base files from prior configurations so zebin == manifest == specs.
+        for old_p in OUT_DIR.glob("layernorm_f16_t2b_opt*.zebin"):
+            if old_p.name not in keep_names or old_p.name == f"{ln_fanout_tag}.zebin":
+                old_p.unlink()
+            manifest["kernels"].pop(old_p.name, None)
+        staging = BUILD_ROOT / f"{ln_fanout_tag}_staging_out"
+        if staging.exists():
+            shutil.rmtree(staging)
+        info = build_target(ln_fanout_tag, ln_fanout_src, ln_fanout_tag, ln_fanout_n, out_dir=staging)
+        if not info:
+            all_ok = False
+        else:
+            src_ze = staging / f"{ln_fanout_tag}.zebin"
+            for b, stem in zip(ln_bx_buckets, ln_bucket_stems):
+                dst = OUT_DIR / f"{stem}.zebin"
+                shutil.copyfile(src_ze, dst)
+                raw = dst.read_bytes()
+                assert hashlib.sha256(raw).hexdigest() == info["sha256"]
+                manifest["kernels"][f"{stem}.zebin"] = {
+                    "sha256": info["sha256"],
+                    "bytes": info["bytes"],
+                    "source": "src/esimd_kernels",
+                    "entry_name": info["entry_name"],
+                    "num_args": ln_fanout_n,
+                }
+                print(f"[MANIFEST] {stem}.zebin (bx={b}) sha256={info['sha256'][:16]}...")
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("BUILD_ALL_OK" if all_ok else "BUILD_FAILED")
     return 0 if all_ok else 1

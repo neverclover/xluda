@@ -21,6 +21,9 @@ wrappers ``try_layernorm`` / ``try_softmax`` / ``try_gemv`` (and ``try_rmsnorm``
 ``device.type == 'xpu'`` and return ``None`` for CPU tensors. Their per-process env switches
 ``CUDA_A770_ESIMD_LN``, ``CUDA_A770_ESIMD_SOFTMAX``, ``CUDA_A770_ESIMD_GEMV`` and
 ``CUDA_A770_ESIMD_NATIVE_LAUNCH`` are read once per process (cached), default enabled.
+Self-written opt stems (38 total registered): ``gemv_bf16_t2b_opt`` (bx=32, sig pppii) and
+``layernorm_f16_t2b_opt_bx16``/``_bx48`` (sig ppppif; same compiled DG2 image instantiated at
+two fixed group sizes). Opt-in preference envelopes above fall back to Aurex stems on miss/failure.
 Observability: ``get_stats()`` returns per-path launch counters, fallback reasons and errors.
 Set ``CUDA_A770_ESIMD_DEBUG=1`` to print concise internal exception traces to stderr.
 """
@@ -88,6 +91,7 @@ _KERNEL_SPECS = {
     "gemv_bf16_r2": _KernelSpec("gemv_bf16_r2", 256, ("ppp" + "iii")),
     "gemv_bf16_r3": _KernelSpec("gemv_bf16_r3", 256, ("ppp" + "iii")),
     "gemv_bf16_r4": _KernelSpec("gemv_bf16_r4", 256, ("ppp" + "iii")),
+    "gemv_bf16_t2b_opt": _KernelSpec("gemv_bf16_t2b_opt", 32, "pppii"),
     "gemv_f16_r1": _KernelSpec("gemv_f16_r1", 128, ("ppp" + "iii")),
     "gemv_f16_r2": _KernelSpec("gemv_f16_r2", 128, ("ppp" + "iii")),
     "gemv_f16_r3": _KernelSpec("gemv_f16_r3", 128, ("ppp" + "iii")),
@@ -96,6 +100,8 @@ _KERNEL_SPECS = {
     "layernorm_bf16_wg64": _KernelSpec("layernorm_bf16_wg64", 64, ("pppp" + "i" + "f" + "i")),
     "layernorm_f16_w": _KernelSpec("layernorm_f16_w", 128, ("ppp" + "i" + "f")),
     "layernorm_f16_wb": _KernelSpec("layernorm_f16_wb", 128, ("pppp" + "i" + "f")),
+    "layernorm_f16_t2b_opt_bx16": _KernelSpec("layernorm_f16_t2b_opt_bx16", 16, "ppppif"),
+    "layernorm_f16_t2b_opt_bx48": _KernelSpec("layernorm_f16_t2b_opt_bx48", 48, "ppppif"),
     "layernorm_f32_wg128": _KernelSpec("layernorm_f32_wg128", 128, ("pppp" + "i" + "f" + "i")),
     "layernorm_f32_wg64": _KernelSpec("layernorm_f32_wg64", 64, ("pppp" + "i" + "f" + "i")),
     "rope_f16_q": _KernelSpec("rope_f16_q", 128, ("p" + "i" * 5 + "f")),
@@ -175,6 +181,45 @@ _NATIVE_ALLOWED_CACHE = None
 _ESIMD_LN_ENABLED = os.environ.get("CUDA_A770_ESIMD_LN", "1") != "0"
 _ESIMD_SOFTMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_SOFTMAX", "1") != "0"
 _ESIMD_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_GEMV", "1") != "0"
+_ESIMD_GEMV_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_GEMV_OPT", "1") != "0"
+_ESIMD_LN_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_LN_OPT", "1") != "0"
+
+
+def _gemv_bf16_opt_preferred(m_dim: int, k_dim: int) -> bool:
+    """Measured A770 pure-GPU winning envelope for gemv_bf16_t2b_opt vs gemv_bf16_r1 (B=1).
+
+    Requires K % 64 == 0 (pure 64-wide main loop, no tail path). Verified across interior
+    grids via 32-node L0 command-list replay (zero points below 1.0x):
+      - 1 <= M <= 512 and 1024 <= K <= 16384: 1.08x..4.64x vs r1 (mean ~1.5x+)
+      - 513 <= M <= 4096 and 4096 <= K <= 16384: 1.03x..1.65x+ vs r1 (mean ~1.6x)
+    Outside this envelope (small K large M) r1 is retained because its 16-row workgroups
+    amortize SLM reduction better. Note standalone WDDM eager launches still see the
+    ~45-50us per-launch submission floor on Xeon D-1581; gains apply to kernel execution
+    inside multi-op chains / L0 command-list replay and large-K GPU-bound calls.
+    """
+    if m_dim < 1 or k_dim < 1024 or k_dim > 16384 or (k_dim % 64) != 0:
+        return False
+    if m_dim <= 512:
+        return True
+    return k_dim >= 4096 and m_dim <= 4096
+
+
+def _layernorm_f16_opt_stem(cols: int, rows: int) -> str | None:
+    """Return matching bx-bucket stem for measured FP16 LayerNorm decode regions, else None.
+
+    Kernel assigns one 32-wide tile per work-item at col=lid*32, so bx MUST cover
+    round_up(cols/32, 16) (all bx SLM slots are initialized before the single barrier):
+      - 64 <= cols <= 512 (bx16), 1 <= rows <= 16: 60 interior points, min 1.006x, mean 1.074x
+      - 1024 < cols <= 1536 (bx48), 1 <= rows <= 8: 48 interior points, min 1.014x, mean 1.062x
+    Other column ranges (including bx32 / bx64 buckets) fall back to layernorm_f16_wb.
+    """
+    if rows < 1 or (cols % 32) != 0:
+        return None
+    if 64 <= cols <= 512 and rows <= 16:
+        return "layernorm_f16_t2b_opt_bx16"
+    if 1024 < cols <= 1536 and rows <= 8:
+        return "layernorm_f16_t2b_opt_bx48"
+    return None
 
 
 def _native_launch_allowed() -> bool:
@@ -794,7 +839,10 @@ def try_layernorm(input_t, weight_t=None, bias_t=None, eps=1e-5, out=None):
 
     Requires inference tensors (requires_grad=False), contiguous last-dim `cols` divisible by 8,
     and 16-byte aligned pointers for vector loads. Returns `out` tensor or None for fallback.
-    Set `CUDA_A770_ESIMD_LN=0` to disable this path explicitly.
+    FP16 weight+bias shapes inside measured decode boxes (_layernorm_f16_opt_stem) try XLUDA's
+    self-written layernorm_f16_t2b_opt_bx16/bx48 first and fall back to layernorm_f16_wb.
+    Set `CUDA_A770_ESIMD_LN=0` to disable all LN ESIMD or `CUDA_A770_ESIMD_LN_OPT=0` to disable
+    only the self-written opt LN (both read once per process).
     """
     try:
         import torch
@@ -855,6 +903,10 @@ def try_layernorm(input_t, weight_t=None, bias_t=None, eps=1e-5, out=None):
             flags = (1 if weight_t is not None else 0) | (2 if bias_t is not None else 0)
             vals = (xp, wp, bp, yp, cols, float(eps), flags)
 
+        if stem == "layernorm_f16_wb" and _ESIMD_LN_OPT_ENABLED:
+            opt_stem = _layernorm_f16_opt_stem(cols, rows)
+            if opt_stem is not None and _launch(opt_stem, rows, vals, xp, torch):
+                return out_t
         ok = _launch(stem, rows, vals, xp, torch)
         return out_t if ok else None
     except Exception as e:
@@ -915,7 +967,10 @@ def try_gemv(weight_t, x_t, out=None):
 
     `weight_t` is [M, K] row-major contiguous, `x_t` is [K] or [B, K] with B in {1,2,3,4}.
     Requires K divisible by 8 and 16-byte aligned pointers for vector loads.
-    Set `CUDA_A770_ESIMD_GEMV=0` to disable explicitly.
+    BF16 B=1 shapes inside the measured winning envelope (_gemv_bf16_opt_preferred)
+    try XLUDA's self-written gemv_bf16_t2b_opt (K%64==0) first and fall back to r1.
+    Set `CUDA_A770_ESIMD_GEMV=0` to disable all GEMV ESIMD or `CUDA_A770_ESIMD_GEMV_OPT=0`
+    to disable only the self-written opt GEMV (both read once per process).
     """
     try:
         import torch
@@ -948,6 +1003,9 @@ def try_gemv(weight_t, x_t, out=None):
         wptr, xptr, yptr = int(weight_t.data_ptr()), int(x_t.data_ptr()), int(full_out.data_ptr())
         if (wptr & 15) or (xptr & 15) or (yptr & 15):
             return None
+        if b_rows == 1 and weight_t.dtype == torch.bfloat16 and _ESIMD_GEMV_OPT_ENABLED and _gemv_bf16_opt_preferred(m_dim, k_dim):
+            if _launch("gemv_bf16_t2b_opt", (m_dim + 3) // 4, (wptr, xptr, yptr, m_dim, k_dim), wptr, torch):
+                return full_out.view(m_dim) if x_was_1d else full_out
         stem = (f"gemv_f16_r{b_rows}" if weight_t.dtype == torch.float16 else f"gemv_bf16_r{b_rows}")
         gx = (m_dim + 7) // 8 if weight_t.dtype == torch.float16 else (m_dim + 15) // 16
         ok = _launch(stem, gx, (wptr, xptr, yptr, m_dim, k_dim, b_rows), wptr, torch)

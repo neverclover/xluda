@@ -142,7 +142,12 @@ class FastDispatchTests(unittest.TestCase):
                             suffix = "w" if b is None else "wb"
                         ref = F.layer_norm(x.cpu().float(), (c,), None if w is None else w.cpu().float(),
                                            None if b is None else b.cpu().float(), eps)
-                        self._compare(f"layernorm_{tag}_{suffix}", "layernorm", (x, w, b, eps), ref)
+                        exp_stem = f"layernorm_{tag}_{suffix}"
+                        if dt == torch.float16 and suffix == "wb":
+                            opt_s = es._layernorm_f16_opt_stem(c, int(x.numel()) // c)
+                            if opt_s is not None:
+                                exp_stem = opt_s
+                        self._compare(exp_stem, "layernorm", (x, w, b, eps), ref)
             if dt == torch.float32:
                 continue
             for c in (8, 100, 128, 129, 150, 512, 1000, 1024, 1032, 2048):
@@ -182,7 +187,8 @@ class FastDispatchTests(unittest.TestCase):
     def test_01_default_native(self):
         self.assertTrue(es._native_launch_allowed())
         self._matrix("native")
-        self.assertEqual(len(self.fast._writers), 20)
+        self.assertEqual(len(self.fast._writers), 21)
+        self.assertIn("layernorm_f16_t2b_opt_bx16", self.fast._writers)
         # Compare with the DLL's actual storage, independently of the ctypes
         # refs used to construct the writer. No synthetic arguments are launched.
         lib = es._native_lib()
@@ -608,7 +614,12 @@ class FastDispatchTests(unittest.TestCase):
                     w, b = _rand(cols, dtype=dt), _rand(cols, dtype=dt)
                     suffix = "wb" if dt == torch.float16 else ("wg64" if cols == 64 else "wg128")
                     ref = F.layer_norm(x.cpu().float(), (cols,), w.cpu().float(), b.cpu().float())
-                    self._compare(f"layernorm_{tag}_{suffix}", "layernorm", (x, w, b), ref)
+                    exp_stem = f"layernorm_{tag}_{suffix}"
+                    if dt == torch.float16:
+                        opt_s = es._layernorm_f16_opt_stem(cols, 3)
+                        if opt_s is not None:
+                            exp_stem = opt_s
+                    self._compare(exp_stem, "layernorm", (x, w, b), ref)
         for cols in (1024, 1025, 32768):
             with self.subTest(softmax=cols):
                 x = _rand(9, cols, dtype=torch.bfloat16)
