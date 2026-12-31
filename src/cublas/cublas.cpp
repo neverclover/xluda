@@ -1,4 +1,5 @@
 #include "cublas_common.hpp"
+#include "../cufft/cu_shared_uvm_compat.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -1942,6 +1943,246 @@ static cublasStatus_t do_getri_batched(
     return CUBLAS_STATUS_SUCCESS;
 }
 
+template <typename T>
+cublasStatus_t do_scal_complex_impl(cublasHandle_t handle, int n, const void* alpha, void* x, int incx) {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!alpha || !x) return CUBLAS_STATUS_INVALID_VALUE;
+    if (incx == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n <= 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    T a = read_scalar<T>(*q, static_cast<const T*>(alpha), handle->pointer_mode);
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), n, incx);
+    for (int i = 0; i < n; ++i) vx[static_cast<size_t>(i)] = a * vx[static_cast<size_t>(i)];
+    store_vec<T>(*q, static_cast<T*>(x), n, incx, vx);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T, typename R>
+cublasStatus_t do_asum_impl(cublasHandle_t handle, int n, const void* x, int incx, R* result) {
+    if (!handle || !result) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || incx == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (n == 0) {
+        write_result_scalar<R>(*q, result, R(0));
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), n, incx);
+    R sum = R(0);
+    for (int i = 0; i < n; ++i) sum += static_cast<R>(scalar_traits<T>::abs1(vx[static_cast<size_t>(i)]));
+    write_result_scalar<R>(*q, result, sum);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T, typename R>
+cublasStatus_t do_nrm2_impl(cublasHandle_t handle, int n, const void* x, int incx, R* result) {
+    if (!handle || !result) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || incx == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (n == 0) {
+        write_result_scalar<R>(*q, result, R(0));
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), n, incx);
+    R sum = R(0);
+    for (int i = 0; i < n; ++i) {
+        auto v = vx[static_cast<size_t>(i)];
+        R re = static_cast<R>(scalar_traits<T>::real_part(v));
+        if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+            sum += re * re;
+        } else {
+            R im = static_cast<R>(v.imag());
+            sum += re * re + im * im;
+        }
+    }
+    write_result_scalar<R>(*q, result, std::sqrt(sum));
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_amin_impl(cublasHandle_t handle, int n, const void* x, int incx, int* result) {
+    if (!handle || !result) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n < 0 || incx == 0) return CUBLAS_STATUS_INVALID_VALUE;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (n == 0) {
+        write_result_scalar<int>(*q, result, 0);
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), n, incx);
+    int best = 0;
+    auto best_val = scalar_traits<T>::abs1(vx[0]);
+    for (int i = 1; i < n; ++i) {
+        auto v = scalar_traits<T>::abs1(vx[static_cast<size_t>(i)]);
+        if (v < best_val) { best_val = v; best = i; }
+    }
+    write_result_scalar<int>(*q, result, best + 1);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_ger_impl(cublasHandle_t handle, int m, int n, const void* alpha,
+                           const void* x, int incx, const void* y, int incy, void* A, int lda,
+                           bool conjugate_y) {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!alpha || !x || !y || !A) return CUBLAS_STATUS_INVALID_VALUE;
+    if (m < 0 || n < 0 || incx == 0 || incy == 0 || lda < std::max(1, m)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (m == 0 || n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    T a = read_scalar<T>(*q, static_cast<const T*>(alpha), handle->pointer_mode);
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), m, incx);
+    auto vy = fetch_vec<T>(*q, static_cast<const T*>(y), n, incy);
+    auto hA = fetch_mat<T>(*q, static_cast<const T*>(A), m, n, lda);
+    for (int j = 0; j < n; ++j) {
+        T yj = conjugate_y ? scalar_traits<T>::conj(vy[static_cast<size_t>(j)]) : vy[static_cast<size_t>(j)];
+        for (int i = 0; i < m; ++i) {
+            hA[static_cast<size_t>(j) * m + i] += a * vx[static_cast<size_t>(i)] * yj;
+        }
+    }
+    store_mat<T>(*q, static_cast<T*>(A), m, n, lda, hA);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_dgmm_impl(cublasHandle_t handle, int mode, int m, int n, const void* A, int lda,
+                            const void* x, int incx, void* C, int ldc) {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!A || !x || !C) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((mode != 0 && mode != 1) || m < 0 || n < 0 || incx == 0 || lda < std::max(1, m) || ldc < std::max(1, m))
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (m == 0 || n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    int xlen = (mode == 0) ? m : n;
+    auto vx = fetch_vec<T>(*q, static_cast<const T*>(x), xlen, incx);
+    auto hA = fetch_mat<T>(*q, static_cast<const T*>(A), m, n, lda);
+    std::vector<T> hC(static_cast<size_t>(m) * n, T(0));
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            T xv = (mode == 0) ? vx[static_cast<size_t>(i)] : vx[static_cast<size_t>(j)];
+            hC[static_cast<size_t>(j) * m + i] = xv * hA[static_cast<size_t>(j) * m + i];
+        }
+    }
+    store_mat<T>(*q, static_cast<T*>(C), m, n, ldc, hC);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_syrk_complex_impl(cublasHandle_t handle, int uplo, int trans, int n, int k,
+                                    const void* alpha, const void* A, int lda,
+                                    const void* beta, void* C, int ldc) {
+    if (!handle) return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!alpha || !beta || !A || !C) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((uplo != 0 && uplo != 1) || (trans != CUBLAS_OP_N && trans != CUBLAS_OP_T) || n < 0 || k < 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    int lda_min = (trans == CUBLAS_OP_N) ? std::max(1, n) : std::max(1, k);
+    if (lda < lda_min || ldc < std::max(1, n)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    T a = read_scalar<T>(*q, static_cast<const T*>(alpha), handle->pointer_mode);
+    T b = read_scalar<T>(*q, static_cast<const T*>(beta), handle->pointer_mode);
+    auto hA = (trans == CUBLAS_OP_N) ? fetch_mat<T>(*q, static_cast<const T*>(A), n, k, lda)
+                                     : fetch_mat<T>(*q, static_cast<const T*>(A), k, n, lda);
+    auto hC = fetch_mat<T>(*q, static_cast<const T*>(C), n, n, ldc);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            if ((uplo == 0 && i < j) || (uplo == 1 && i > j)) continue;
+            T s(0);
+            for (int kk = 0; kk < k; ++kk) {
+                T a1 = (trans == CUBLAS_OP_N) ? hA[static_cast<size_t>(kk) * n + i] : hA[static_cast<size_t>(i) * k + kk];
+                T a2 = (trans == CUBLAS_OP_N) ? hA[static_cast<size_t>(kk) * n + j] : hA[static_cast<size_t>(j) * k + kk];
+                s += a1 * a2;
+            }
+            size_t idx = static_cast<size_t>(j) * n + i;
+            hC[idx] = a * s + b * hC[idx];
+        }
+    }
+    store_mat<T>(*q, static_cast<T*>(C), n, n, ldc, hC);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_sbmv_impl(cublasHandle_t handle, int uplo, int n, int k,
+                            const T* alpha, const T* A, int lda, const T* x, int incx,
+                            const T* beta, T* y, int incy) {
+    if (!handle || !alpha || !A || !x || !beta || !y) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((uplo != 0 && uplo != 1) || n < 0 || k < 0 || lda < k + 1 || incx == 0 || incy == 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    T a = read_scalar<T>(*q, alpha, handle->pointer_mode);
+    T b = read_scalar<T>(*q, beta, handle->pointer_mode);
+    auto hAb = fetch_mat<T>(*q, A, lda, n, lda);
+    auto vx = fetch_vec<T>(*q, x, n, incx);
+    auto vy = fetch_vec<T>(*q, y, n, incy);
+    auto elem = [&](int r, int c) -> T {
+        if (uplo == 0) {
+            return (r >= c) ? hAb[static_cast<size_t>(r - c) + static_cast<size_t>(c) * lda]
+                            : hAb[static_cast<size_t>(c - r) + static_cast<size_t>(r) * lda];
+        }
+        return (r <= c) ? hAb[static_cast<size_t>(r - c + k) + static_cast<size_t>(c) * lda]
+                        : hAb[static_cast<size_t>(c - r + k) + static_cast<size_t>(r) * lda];
+    };
+    std::vector<T> out_y(static_cast<size_t>(n), T(0));
+    for (int i = 0; i < n; ++i) {
+        T acc(0);
+        int j0 = std::max(0, i - k), j1 = std::min(n - 1, i + k);
+        for (int j = j0; j <= j1; ++j) acc += elem(i, j) * vx[static_cast<size_t>(j)];
+        out_y[static_cast<size_t>(i)] = a * acc + b * vy[static_cast<size_t>(i)];
+    }
+    store_vec<T>(*q, y, n, incy, out_y);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_tpttr_impl(cublasHandle_t handle, int uplo, int n, const T* AP, T* A, int lda) {
+    if (!handle || !AP || !A) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((uplo != 0 && uplo != 1) || n < 0 || lda < std::max(1, n)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    size_t np = static_cast<size_t>(n) * (static_cast<size_t>(n) + 1) / 2;
+    auto hAP = fetch_array_any<T>(*q, AP, np);
+    std::vector<T> hA(static_cast<size_t>(n) * n, T(0));
+    size_t idx = 0;
+    if (uplo == 0) {
+        for (int j = 0; j < n; ++j)
+            for (int i = j; i < n; ++i) hA[static_cast<size_t>(j) * n + i] = hAP[idx++];
+    } else {
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i <= j; ++i) hA[static_cast<size_t>(j) * n + i] = hAP[idx++];
+    }
+    store_mat<T>(*q, A, n, n, lda, hA);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+cublasStatus_t do_trttp_impl(cublasHandle_t handle, int uplo, int n, const T* A, int lda, T* AP) {
+    if (!handle || !A || !AP) return CUBLAS_STATUS_INVALID_VALUE;
+    if ((uplo != 0 && uplo != 1) || n < 0 || lda < std::max(1, n)) return CUBLAS_STATUS_INVALID_VALUE;
+    if (n == 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue* q = get_sycl_queue_for_stream(handle->stream);
+    if (!q) return CUBLAS_STATUS_NOT_INITIALIZED;
+    auto hA = fetch_mat<T>(*q, A, n, n, lda);
+    size_t np = static_cast<size_t>(n) * (static_cast<size_t>(n) + 1) / 2;
+    std::vector<T> hAP(np, T(0));
+    size_t idx = 0;
+    if (uplo == 0) {
+        for (int j = 0; j < n; ++j)
+            for (int i = j; i < n; ++i) hAP[idx++] = hA[static_cast<size_t>(j) * n + i];
+    } else {
+        for (int j = 0; j < n; ++j)
+            for (int i = 0; i <= j; ++i) hAP[idx++] = hA[static_cast<size_t>(j) * n + i];
+    }
+    store_array_any<T>(*q, AP, hAP);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 } // anonymous namespace
 
 extern "C" {
@@ -1951,6 +2192,7 @@ extern "C" {
  * ========================================================================= */
 cublasStatus_t cublasCreate_v2(cublasHandle_t* handle) {
     CUBLAS_TRY
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUBLAS_STATUS_INVALID_VALUE;
     if (a770_init() != 0) return CUBLAS_STATUS_NOT_INITIALIZED;
     auto* ctx = new (std::nothrow) cublasContext();
@@ -4492,6 +4734,103 @@ cublasStatus_t cublasZgeam(
     store_mat<std::complex<double>>(*q, zC, m, n, ldc, hC);
     return CUBLAS_STATUS_SUCCESS;
     CUBLAS_CATCH("cublasZgeam")
+}
+
+cublasStatus_t cublasSdgmm(cublasHandle_t handle, int mode, int m, int n, const float* A, int lda, const float* x, int incx, float* C, int ldc) {
+    CUBLAS_TRY return do_dgmm_impl<float>(handle, mode, m, n, A, lda, x, incx, C, ldc); CUBLAS_CATCH("cublasSdgmm")
+}
+cublasStatus_t cublasDdgmm(cublasHandle_t handle, int mode, int m, int n, const double* A, int lda, const double* x, int incx, double* C, int ldc) {
+    CUBLAS_TRY return do_dgmm_impl<double>(handle, mode, m, n, A, lda, x, incx, C, ldc); CUBLAS_CATCH("cublasDdgmm")
+}
+cublasStatus_t cublasCdgmm(cublasHandle_t handle, int mode, int m, int n, const void* A, int lda, const void* x, int incx, void* C, int ldc) {
+    CUBLAS_TRY return do_dgmm_impl<std::complex<float>>(handle, mode, m, n, A, lda, x, incx, C, ldc); CUBLAS_CATCH("cublasCdgmm")
+}
+cublasStatus_t cublasZdgmm(cublasHandle_t handle, int mode, int m, int n, const void* A, int lda, const void* x, int incx, void* C, int ldc) {
+    CUBLAS_TRY return do_dgmm_impl<std::complex<double>>(handle, mode, m, n, A, lda, x, incx, C, ldc); CUBLAS_CATCH("cublasZdgmm")
+}
+cublasStatus_t cublasSger_v2(cublasHandle_t handle, int m, int n, const float* alpha, const float* x, int incx, const float* y, int incy, float* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<float>(handle, m, n, alpha, x, incx, y, incy, A, lda, false); CUBLAS_CATCH("cublasSger_v2")
+}
+cublasStatus_t cublasDger_v2(cublasHandle_t handle, int m, int n, const double* alpha, const double* x, int incx, const double* y, int incy, double* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<double>(handle, m, n, alpha, x, incx, y, incy, A, lda, false); CUBLAS_CATCH("cublasDger_v2")
+}
+cublasStatus_t cublasCgeru_v2(cublasHandle_t handle, int m, int n, const void* alpha, const void* x, int incx, const void* y, int incy, void* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<std::complex<float>>(handle, m, n, alpha, x, incx, y, incy, A, lda, false); CUBLAS_CATCH("cublasCgeru_v2")
+}
+cublasStatus_t cublasCgerc_v2(cublasHandle_t handle, int m, int n, const void* alpha, const void* x, int incx, const void* y, int incy, void* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<std::complex<float>>(handle, m, n, alpha, x, incx, y, incy, A, lda, true); CUBLAS_CATCH("cublasCgerc_v2")
+}
+cublasStatus_t cublasZgeru_v2(cublasHandle_t handle, int m, int n, const void* alpha, const void* x, int incx, const void* y, int incy, void* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<std::complex<double>>(handle, m, n, alpha, x, incx, y, incy, A, lda, false); CUBLAS_CATCH("cublasZgeru_v2")
+}
+cublasStatus_t cublasZgerc_v2(cublasHandle_t handle, int m, int n, const void* alpha, const void* x, int incx, const void* y, int incy, void* A, int lda) {
+    CUBLAS_TRY return do_ger_impl<std::complex<double>>(handle, m, n, alpha, x, incx, y, incy, A, lda, true); CUBLAS_CATCH("cublasZgerc_v2")
+}
+cublasStatus_t cublasCscal_v2(cublasHandle_t handle, int n, const void* alpha, void* x, int incx) {
+    CUBLAS_TRY return do_scal_complex_impl<std::complex<float>>(handle, n, alpha, x, incx); CUBLAS_CATCH("cublasCscal_v2")
+}
+cublasStatus_t cublasZscal_v2(cublasHandle_t handle, int n, const void* alpha, void* x, int incx) {
+    CUBLAS_TRY return do_scal_complex_impl<std::complex<double>>(handle, n, alpha, x, incx); CUBLAS_CATCH("cublasZscal_v2")
+}
+cublasStatus_t cublasCsyrk_v2(cublasHandle_t handle, int uplo, int trans, int n, int k, const void* alpha, const void* A, int lda, const void* beta, void* C, int ldc) {
+    CUBLAS_TRY return do_syrk_complex_impl<std::complex<float>>(handle, uplo, trans, n, k, alpha, A, lda, beta, C, ldc); CUBLAS_CATCH("cublasCsyrk_v2")
+}
+cublasStatus_t cublasZsyrk_v2(cublasHandle_t handle, int uplo, int trans, int n, int k, const void* alpha, const void* A, int lda, const void* beta, void* C, int ldc) {
+    CUBLAS_TRY return do_syrk_complex_impl<std::complex<double>>(handle, uplo, trans, n, k, alpha, A, lda, beta, C, ldc); CUBLAS_CATCH("cublasZsyrk_v2")
+}
+cublasStatus_t cublasDasum_v2(cublasHandle_t handle, int n, const double* x, int incx, double* result) {
+    CUBLAS_TRY return do_asum_impl<double, double>(handle, n, x, incx, result); CUBLAS_CATCH("cublasDasum_v2")
+}
+cublasStatus_t cublasScasum_v2(cublasHandle_t handle, int n, const void* x, int incx, float* result) {
+    CUBLAS_TRY return do_asum_impl<std::complex<float>, float>(handle, n, x, incx, result); CUBLAS_CATCH("cublasScasum_v2")
+}
+cublasStatus_t cublasDzasum_v2(cublasHandle_t handle, int n, const void* x, int incx, double* result) {
+    CUBLAS_TRY return do_asum_impl<std::complex<double>, double>(handle, n, x, incx, result); CUBLAS_CATCH("cublasDzasum_v2")
+}
+cublasStatus_t cublasDnrm2_v2(cublasHandle_t handle, int n, const double* x, int incx, double* result) {
+    CUBLAS_TRY return do_nrm2_impl<double, double>(handle, n, x, incx, result); CUBLAS_CATCH("cublasDnrm2_v2")
+}
+cublasStatus_t cublasScnrm2_v2(cublasHandle_t handle, int n, const void* x, int incx, float* result) {
+    CUBLAS_TRY return do_nrm2_impl<std::complex<float>, float>(handle, n, x, incx, result); CUBLAS_CATCH("cublasScnrm2_v2")
+}
+cublasStatus_t cublasDznrm2_v2(cublasHandle_t handle, int n, const void* x, int incx, double* result) {
+    CUBLAS_TRY return do_nrm2_impl<std::complex<double>, double>(handle, n, x, incx, result); CUBLAS_CATCH("cublasDznrm2_v2")
+}
+cublasStatus_t cublasIsamin_v2(cublasHandle_t handle, int n, const float* x, int incx, int* result) {
+    CUBLAS_TRY return do_amin_impl<float>(handle, n, x, incx, result); CUBLAS_CATCH("cublasIsamin_v2")
+}
+cublasStatus_t cublasIdamin_v2(cublasHandle_t handle, int n, const double* x, int incx, int* result) {
+    CUBLAS_TRY return do_amin_impl<double>(handle, n, x, incx, result); CUBLAS_CATCH("cublasIdamin_v2")
+}
+cublasStatus_t cublasIcamin_v2(cublasHandle_t handle, int n, const void* x, int incx, int* result) {
+    CUBLAS_TRY return do_amin_impl<std::complex<float>>(handle, n, x, incx, result); CUBLAS_CATCH("cublasIcamin_v2")
+}
+cublasStatus_t cublasIzamin_v2(cublasHandle_t handle, int n, const void* x, int incx, int* result) {
+    CUBLAS_TRY return do_amin_impl<std::complex<double>>(handle, n, x, incx, result); CUBLAS_CATCH("cublasIzamin_v2")
+}
+cublasStatus_t cublasSsbmv_v2(cublasHandle_t handle, int uplo, int n, int k, const float* alpha, const float* A, int lda, const float* x, int incx, const float* beta, float* y, int incy) {
+    CUBLAS_TRY return do_sbmv_impl<float>(handle, uplo, n, k, alpha, A, lda, x, incx, beta, y, incy); CUBLAS_CATCH("cublasSsbmv_v2")
+}
+cublasStatus_t cublasDsbmv_v2(cublasHandle_t handle, int uplo, int n, int k, const double* alpha, const double* A, int lda, const double* x, int incx, const double* beta, double* y, int incy) {
+    CUBLAS_TRY return do_sbmv_impl<double>(handle, uplo, n, k, alpha, A, lda, x, incx, beta, y, incy); CUBLAS_CATCH("cublasDsbmv_v2")
+}
+cublasStatus_t cublasStpttr(cublasHandle_t handle, int uplo, int n, const float* AP, float* A, int lda) {
+    CUBLAS_TRY return do_tpttr_impl<float>(handle, uplo, n, AP, A, lda); CUBLAS_CATCH("cublasStpttr")
+}
+cublasStatus_t cublasDtpttr(cublasHandle_t handle, int uplo, int n, const double* AP, double* A, int lda) {
+    CUBLAS_TRY return do_tpttr_impl<double>(handle, uplo, n, AP, A, lda); CUBLAS_CATCH("cublasDtpttr")
+}
+cublasStatus_t cublasStrttp(cublasHandle_t handle, int uplo, int n, const float* A, int lda, float* AP) {
+    CUBLAS_TRY return do_trttp_impl<float>(handle, uplo, n, A, lda, AP); CUBLAS_CATCH("cublasStrttp")
+}
+cublasStatus_t cublasDtrttp(cublasHandle_t handle, int uplo, int n, const double* A, int lda, double* AP) {
+    CUBLAS_TRY return do_trttp_impl<double>(handle, uplo, n, A, lda, AP); CUBLAS_CATCH("cublasDtrttp")
+}
+cublasStatus_t cublasCgetriBatched(cublasHandle_t handle, int n, const void* const Aarray[], int lda, const int* PivotArray, void* const Carray[], int ldc, int* infoArray, int batchSize) {
+    CUBLAS_TRY return do_getri_batched<std::complex<float>>(handle, n, reinterpret_cast<const std::complex<float>* const*>(Aarray), lda, PivotArray, reinterpret_cast<std::complex<float>* const*>(Carray), ldc, infoArray, batchSize); CUBLAS_CATCH("cublasCgetriBatched")
+}
+cublasStatus_t cublasZgetriBatched(cublasHandle_t handle, int n, const void* const Aarray[], int lda, const int* PivotArray, void* const Carray[], int ldc, int* infoArray, int batchSize) {
+    CUBLAS_TRY return do_getri_batched<std::complex<double>>(handle, n, reinterpret_cast<const std::complex<double>* const*>(Aarray), lda, PivotArray, reinterpret_cast<std::complex<double>* const*>(Carray), ldc, infoArray, batchSize); CUBLAS_CATCH("cublasZgetriBatched")
 }
 
 } // extern "C"
