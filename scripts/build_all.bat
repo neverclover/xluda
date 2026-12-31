@@ -108,7 +108,12 @@ cl %MSVC_FLAGS% /LD "%SRC%\src\cufft\cufftw.cpp" /Fo:"%OBJ%\\cufftw.obj" /Fe:"%O
 if errorlevel 1 ( echo [FAIL] cufftw64_11.dll & exit /b 25 )
 cl %MSVC_FLAGS% /LD "%SRC%\src\nvjitlink\nvjitlink.cpp" /Fo:"%OBJ%\\nvjitlink.obj" /Fe:"%OUT%\nvJitLink_120_0.dll" /link /DEF:"%SRC%\src\nvjitlink\nvjitlink.def" /IMPLIB:"%OBJ%\nvJitLink_120_0.lib"
 if errorlevel 1 ( echo [FAIL] nvJitLink_120_0.dll & exit /b 26 )
-copy /Y "%OUT%\nvJitLink_120_0.dll" "%OUT%\nvJitLink_120.dll" >nul
+copy /Y "%OUT%\nvJitLink_120_0.dll" "%OUT%\nvJitLink_120.dll" >/dev/null
+
+:step14
+echo === [14/14] cuda_a770_layerb_l0.dll (MSVC native L0 fast launcher) ===
+call "%SRC%\scripts\build_layerb_launcher.bat"
+if errorlevel 1 ( echo [FAIL] cuda_a770_layerb_l0.dll & exit /b 26 )
 
 echo === BUILD_ALL_OK ===
 dir /B "%OUT%"

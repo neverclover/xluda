@@ -89,7 +89,11 @@ $runtimeFiles = @(
     "nvJitLink_120_0.dll",
     "nvJitLink_120.dll",
     "nvidia-smi.exe",
-    "cuda-a770-run.exe"
+    "cuda-a770-run.exe",
+    "cuda_a770_layerb_l0.dll"
+)
+$optionalRuntimeFiles = @(
+    "cuda_a770_esimd.dll"
 )
 
 if (-not (Test-Path $SourceBinDir)) {
@@ -108,6 +112,13 @@ foreach ($f in $runtimeFiles) {
     }
     Copy-Item -Path $src -Destination (Join-Path $binDir $f) -Force
     $copiedCount++
+}
+foreach ($f in $optionalRuntimeFiles) {
+    $src = Join-Path $SourceBinDir $f
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination (Join-Path $binDir $f) -Force
+        $copiedCount++
+    }
 }
 Write-Host "[deploy] Copied $copiedCount runtime binaries to $binDir" -ForegroundColor Cyan
 
@@ -133,7 +144,7 @@ foreach ($sub in @("tests", "python", "include")) {
 }
 $installScriptsDir = Join-Path $InstallRoot "scripts"
 New-Item -ItemType Directory -Force -Path $installScriptsDir | Out-Null
-foreach ($sName in @("deploy-terminal.ps1", "uninstall-terminal.ps1")) {
+foreach ($sName in @("deploy-terminal.ps1", "uninstall-terminal.ps1", "build_layerb_launcher.bat", "build_esimd_kernels.py", "prewarm_blender_cycles_cache.py")) {
     $sPath = Join-Path $scriptDir $sName
     if (Test-Path -LiteralPath $sPath) {
         Copy-Item -LiteralPath $sPath -Destination (Join-Path $installScriptsDir $sName) -Force

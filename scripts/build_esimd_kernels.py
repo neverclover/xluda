@@ -213,6 +213,7 @@ def main():
         ("seq_lens_csr", "seq_lens_from_csr.cpp", "seq_lens_from_csr", 5),
         ("silu_mul_f16", "silu_and_mul_f16.cpp", "silu_and_mul_f16", 4),
         ("gelu_mul_f16", "gelu_and_mul_f16.cpp", "gelu_and_mul_f16", 4),
+        ("rope_packed_f16", "rope_packed_f16.cpp", "rope_packed_f16", 16),
     ]
     manifest_path = OUT_DIR / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}

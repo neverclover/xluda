@@ -870,7 +870,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             not return_lse
             and win_eff < 0
             and (cap_eff is None or float(cap_eff) <= 0.0)
-            and (not pos_eff or pos_eff.upper() == "NONE")
+            and (not pos_eff or pos_eff.upper() in ("NONE", "ROPE_LLAMA"))
         ):
             try:
                 from . import esimd_l0 as _esimd_l0
@@ -886,6 +886,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     base_scale,
                     num_heads_q=p["num_qo_heads"],
                     num_heads_kv=p["num_kv_heads"],
+                    pos_encoding_mode=pos_eff or "NONE",
+                    rope_scale=p.get("rope_scale"),
+                    rope_theta=p.get("rope_theta"),
                 )
             except Exception:
                 pd_out = None
@@ -1099,6 +1102,17 @@ def apply_rope(
     rope_theta: float = 1e4,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Drop-in ``flashinfer.rope.apply_rope`` for packed ``[total, H, D]`` Q/K."""
+    if q.dtype == torch.float16 and k.dtype == torch.float16:
+        try:
+            from . import esimd_l0 as _esimd_l0
+            res_l0 = _esimd_l0.try_apply_rope(
+                q, k, indptr, offsets, rotary_dim=rotary_dim, interleave=interleave,
+                rope_scale=rope_scale, rope_theta=rope_theta,
+            )
+            if res_l0 is not None:
+                return res_l0
+        except Exception:
+            pass
     d_rot = q.shape[-1] if rotary_dim is None else int(rotary_dim)
     half = d_rot // 2
     pos = _positions_from_indptr(indptr, offsets, q.shape[0], q.device)
@@ -1126,6 +1140,19 @@ def apply_llama31_rope(
     old_context_len: int = 8192,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Drop-in ``flashinfer.rope.apply_llama31_rope`` with Llama 3.1 smooth scaling."""
+    if q.dtype == torch.float16 and k.dtype == torch.float16:
+        try:
+            from . import esimd_l0 as _esimd_l0
+            res_l0 = _esimd_l0.try_apply_llama31_rope(
+                q, k, indptr, offsets, rotary_dim=rotary_dim, interleave=interleave,
+                rope_scale=rope_scale, rope_theta=rope_theta,
+                low_freq_factor=low_freq_factor, high_freq_factor=high_freq_factor,
+                old_context_len=old_context_len,
+            )
+            if res_l0 is not None:
+                return res_l0
+        except Exception:
+            pass
     d_rot = q.shape[-1] if rotary_dim is None else int(rotary_dim)
     half = d_rot // 2
     pos = _positions_from_indptr(indptr, offsets, q.shape[0], q.device)

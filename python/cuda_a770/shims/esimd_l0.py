@@ -1,35 +1,135 @@
-"""Pure Level-Zero .zebin direct kernel launcher for Layer-B PyTorch XPU tensors.
+"""Pure Level-Zero .zebin kernel launcher for Layer-B PyTorch XPU tensors.
 
-Design & safety properties:
-- Imports nothing from torch at module import time and performs zero global monkey-patching.
-  Lazily binds Level-Zero / sycl8 getters on first actual kernel launch.
-- Loads pre-compiled DG2 native kernels (.zebin, 0 spill verified) into the *PyTorch XPU* ze_context,
-  so tensor USM pointers from ``tensor.data_ptr()`` belong to the exact same L0 context.
-- Appends/submits kernels directly onto PyTorch's current L0 stream (immediate CL or native queue)
-  with zero host synchronization, preserving stream ordering with surrounding torch kernels.
-- Returns ``None`` (or ``False`` for in-place ops) on any whitelist mismatch or error so callers
-  can transparently fall back to their existing implementation.
-- Respects ``CUDA_A770_ESIMD_L0=0`` kill-switch.
+Architecture (two-tier, both sharing the same precompiled DG2 ESIMD/Aurex .zebin binaries):
+1. Native fast path (default when available): ``cuda_a770_layerb_l0.dll`` (pure MSVC L0, no SYCL
+   runtime ABI dependency) holds one native ``ze_kernel_handle_t`` per (stem, primary context),
+   validates ``numKernelArgs`` and ``spillMemSize`` at load, verifies .zebin SHA-256 against
+   ``manifest.json``, stages arguments in C-owned memory and appends directly to torch's current
+   L0 stream (immediate CL or 32-slot IN_ORDER CL/fence ring) after flushing ``ext_oneapi_prod``.
+   Also verifies stream ze_ctx matches kernel ze_ctx on every launch.
+2. Pure-Python ctypes L0 fallback (``_Runtime``): used automatically if the native DLL is absent,
+   disabled via ``CUDA_A770_ESIMD_NATIVE_LAUNCH=0``, fails context check, or returns an L0 error.
+   ``CUDA_A770_ESIMD_L0=0`` disables all Layer-B ESIMD L0 hooks entirely.
 
-Kernel sources: Aurex (MIT License, Copyright (c) 2026 Blackwood416), commit
-124311ddb4828cd18a779c41d11ca3675e4ea8b5, precompiled AOT for Intel Arc DG2 (A770).
+All public ``try_*`` functions enforce strict whitelists and return ``None``/``False`` on mismatch
+so callers transparently fall back to their PyTorch reference implementation.
+Observability: ``get_stats()`` returns per-path launch counters, fallback reasons and errors.
+Set ``CUDA_A770_ESIMD_DEBUG=1`` to print concise internal exception traces to stderr.
 """
 from __future__ import annotations
 
 import ctypes as C
 from ctypes import wintypes
+from dataclasses import dataclass
 import hashlib
 import json
+import math
 import os
 import pathlib
 import struct
+import sys
 import threading
 
 _ENABLED_CACHE = None
 _LOCK = threading.RLock()
 _ZEBIN_DIR = None
-_ZEBIN_HASHES = {}
 _STATE = None
+_MANIFEST = None
+
+# Native fast-path state
+_NATIVE_LIB = None
+_NATIVE_LIB_INIT_DONE = False
+_NATIVE_LIB_ERROR = ""
+_NATIVE_HANDLES = {}
+_NATIVE_DISABLED_STEMS = set()
+_CUR_STREAM_FN = None
+
+# Pure-constant GPU inv_freq cache (keyed ONLY by scalar hyperparameters + device; bounded)
+_INV_FREQ_CACHE = {}
+_INV_FREQ_MAX = 64
+_INDPTR_ARANGE_CACHE = {}
+
+# Observability counters (guarded by _LOCK on update)
+_STAT = {
+    "launches_native_total": 0,
+    "launches_python_total": 0,
+    "launches_native_by_stem": {},
+    "launches_python_by_stem": {},
+    "fallback_reasons": {},
+    "kernels_native_loaded": 0,
+    "internal_exceptions": 0,
+}
+_DEBUG_ENV = os.environ.get("CUDA_A770_ESIMD_DEBUG", "0") == "1"
+_DEBUG_LOG_BUDGET = [32]
+
+
+@dataclass(frozen=True)
+class _KernelSpec:
+    stem: str
+    bx: int
+    sig: str  # 'p' = 8-byte pointer/usm address, 'i' = int32, 'f' = float32
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        return tuple(8 if c == "p" else 4 for c in self.sig)
+
+
+# Declarative single source of truth for native-launched kernels (all bx <= 128).
+_KERNEL_SPECS = {
+    "rmsnorm_f16": _KernelSpec("rmsnorm_f16", 64, ("ppp" + "i" + "f")),
+    "rmsnorm_bf16": _KernelSpec("rmsnorm_bf16", 64, ("ppp" + "i" + "f")),
+    "fused_add_rmsnorm_f16": _KernelSpec("fused_add_rmsnorm_f16", 64, ("ppppp" + "i" + "f")),
+    "fused_add_rmsnorm_bf16": _KernelSpec("fused_add_rmsnorm_bf16", 64, ("ppppp" + "i" + "f")),
+    "seq_lens_from_csr": _KernelSpec("seq_lens_from_csr", 64, ("ppp" + "ii")),
+    "paged_decode_f16_d128": _KernelSpec("paged_decode_f16_d128", 64, ("ppppppp" + "iiii" + "f")),
+    "paged_decode_f16_d64": _KernelSpec("paged_decode_f16_d64", 64, ("ppppppp" + "iiii" + "f")),
+    "silu_and_mul_f16": _KernelSpec("silu_and_mul_f16", 64, ("pp" + "ii")),
+    "gelu_and_mul_f16": _KernelSpec("gelu_and_mul_f16", 64, ("pp" + "ii")),
+    "rope_packed_f16": _KernelSpec("rope_packed_f16", 64, "ppppppp" + "iiiiiiiii"),
+    "sdpa_decode_f16_o1_d128_s4_aligned": _KernelSpec("sdpa_decode_f16_o1_d128_s4_aligned", 128, "pppp" + "iiii" + "f"),
+}
+
+_KIND_TO_NAME = {"p": "ptr", "i": "i32", "f": "f32"}
+
+
+def _note_fallback(reason: str) -> None:
+    d = _STAT["fallback_reasons"]
+    if reason in d:
+        d[reason] += 1
+    elif len(d) < 128:
+        d[reason] = 1
+
+
+def _note_exception(where: str, exc: BaseException) -> None:
+    _STAT["internal_exceptions"] += 1
+    _note_fallback(f"exc:{where}:{type(exc).__name__}")
+    if _DEBUG_ENV and _DEBUG_LOG_BUDGET[0] > 0:
+        _DEBUG_LOG_BUDGET[0] -= 1
+        try:
+            sys.stderr.write(f"[cuda-a770/esimd_l0] {where}: {type(exc).__name__}: {exc}\n")
+        except Exception:
+            pass
+
+
+def get_stats() -> dict:
+    """Return JSON-serializable snapshot of launcher dispatch/fallback statistics."""
+    with _LOCK:
+        out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _STAT.items()}
+        lib_ok = _native_lib() is not None
+    out["native_available"] = lib_ok
+    out["enabled"] = _is_enabled()
+    out["native_disabled_stems"] = sorted(_NATIVE_DISABLED_STEMS)
+    out["native_lib_error"] = _NATIVE_LIB_ERROR
+    out["registered_specs"] = len(_KERNEL_SPECS)
+    return out
+
+
+def reset_stats() -> None:
+    with _LOCK:
+        for k in ("launches_native_total", "launches_python_total", "kernels_native_loaded", "internal_exceptions"):
+            _STAT[k] = 0
+        for k in ("launches_native_by_stem", "launches_python_by_stem", "fallback_reasons"):
+            _STAT[k].clear()
 
 
 def _is_enabled() -> bool:
@@ -39,8 +139,12 @@ def _is_enabled() -> bool:
     return _ENABLED_CACHE
 
 
+def _native_launch_allowed() -> bool:
+    return os.environ.get("CUDA_A770_ESIMD_NATIVE_LAUNCH", "1") != "0"
+
+
 def _find_kernel_dir():
-    global _ZEBIN_DIR
+    global _ZEBIN_DIR, _MANIFEST
     if _ZEBIN_DIR is not None:
         return _ZEBIN_DIR
     candidates = []
@@ -48,13 +152,17 @@ def _find_kernel_dir():
     if env_dir:
         candidates.append(pathlib.Path(env_dir))
     here = pathlib.Path(__file__).resolve()
-    # python/cuda_a770/shims/esimd_l0.py -> python/cuda_a770/kernels_dg2
     candidates.append(here.parent.parent / "kernels_dg2")
-    # installed layout: bin/ alongside python/, or site-packages/cuda_a770/kernels_dg2
     candidates.append(here.parent.parent / "bin" / "esimd_kernels")
     for c in candidates:
         if (c / "rmsnorm_f16.zebin").is_file():
             _ZEBIN_DIR = c
+            mf = c / "manifest.json"
+            if mf.is_file():
+                try:
+                    _MANIFEST = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    _MANIFEST = None
             return c
     return None
 
@@ -332,6 +440,255 @@ class _Runtime:
             return True
 
 
+def _manifest_blob_sha_ok(fname: str, blob: bytes) -> bool:
+    """Pure integrity check of .zebin bytes against manifest.json sha256 (True if no hash listed)."""
+    if not _MANIFEST or not isinstance(_MANIFEST.get("kernels"), dict):
+        return True
+    info = _MANIFEST["kernels"].get(fname)
+    if not isinstance(info, dict) or not info.get("sha256"):
+        return True
+    return hashlib.sha256(blob).hexdigest().lower() == str(info["sha256"]).lower()
+
+
+class _NativeKernel:
+    __slots__ = ("stem", "h", "refs")
+
+    def __init__(self, stem: str, h: int, refs: list):
+        self.stem = stem
+        self.h = h
+        self.refs = refs
+
+
+def _native_lib():
+    """Load cuda_a770_layerb_l0.dll once; returns configured ctypes CDLL or None."""
+    global _NATIVE_LIB, _NATIVE_LIB_INIT_DONE, _NATIVE_LIB_ERROR
+    if _NATIVE_LIB_INIT_DONE:
+        return _NATIVE_LIB or None
+    with _LOCK:
+        if _NATIVE_LIB_INIT_DONE:
+            return _NATIVE_LIB or None
+        _NATIVE_LIB_INIT_DONE = True
+        if not _native_launch_allowed():
+            _NATIVE_LIB_ERROR = "disabled_by_CUDA_A770_ESIMD_NATIVE_LAUNCH"
+            return None
+        try:
+            here = pathlib.Path(__file__).resolve()
+            roots = []
+            env_dll = os.environ.get("CUDA_A770_LAYERB_L0_DLL")
+            if env_dll:
+                roots.append(pathlib.Path(env_dll))
+            env_bin = os.environ.get("CUDA_A770_BIN_DIR")
+            if env_bin:
+                roots.append(pathlib.Path(env_bin) / "cuda_a770_layerb_l0.dll")
+            if len(here.parents) > 3:
+                roots.append(here.parents[3] / "bin" / "cuda_a770_layerb_l0.dll")
+                roots.append(here.parents[3] / "build" / "bin" / "Release" / "cuda_a770_layerb_l0.dll")
+            roots.append(pathlib.Path("cuda_a770_layerb_l0.dll"))
+
+            last_exc = None
+            lib = None
+            for cand in roots:
+                try:
+                    s = str(cand)
+                    p = pathlib.Path(s)
+                    if p.is_absolute():
+                        if not p.is_file():
+                            continue
+                        os.add_dll_directory(str(p.parent))
+                    lib = C.CDLL(s)
+                    break
+                except OSError as e:
+                    last_exc = e
+                    continue
+            if lib is None:
+                _NATIVE_LIB_ERROR = f"dll_not_found: {last_exc}"
+                return None
+
+            lib.a770_lb_runtime_check.argtypes = []
+            lib.a770_lb_runtime_check.restype = C.c_int32
+            lib.a770_lb_get_last_error.argtypes = []
+            lib.a770_lb_get_last_error.restype = C.c_char_p
+            lib.a770_lb_create_kernel.argtypes = [
+                C.c_uint64, C.c_uint64, C.c_void_p, C.c_size_t, C.c_char_p,
+                C.POINTER(C.c_uint32), C.c_uint32, C.c_uint32, C.POINTER(C.c_int32),
+            ]
+            lib.a770_lb_create_kernel.restype = C.c_void_p
+            lib.a770_lb_destroy_kernel.argtypes = [C.c_void_p]
+            lib.a770_lb_destroy_kernel.restype = None
+            lib.a770_lb_arg_storage.argtypes = [C.c_void_p]
+            lib.a770_lb_arg_storage.restype = C.c_void_p
+            lib.a770_lb_arg_offset.argtypes = [C.c_void_p, C.c_uint32, C.POINTER(C.c_uint32)]
+            lib.a770_lb_arg_offset.restype = C.c_int32
+            lib.a770_lb_kernel_properties.argtypes = [C.c_void_p, C.POINTER(C.c_uint32), C.POINTER(C.c_uint32), C.POINTER(C.c_uint32)]
+            lib.a770_lb_kernel_properties.restype = C.c_uint64
+            lib.a770_lb_launch.argtypes = [C.c_void_p, C.c_void_p, C.c_uint32]
+            lib.a770_lb_launch.restype = C.c_int32
+
+            rc = lib.a770_lb_runtime_check()
+            if rc != 0:
+                _NATIVE_LIB_ERROR = f"runtime_check_failed rc={rc} msg={lib.a770_lb_get_last_error().decode(errors='replace')}"
+                return None
+            _NATIVE_LIB = lib
+            return lib
+        except Exception as e:
+            _NATIVE_LIB_ERROR = f"{type(e).__name__}: {e}"
+            _note_exception("native_lib_init", e)
+            return None
+
+
+def _create_native_kernel(lib, spec: _KernelSpec, kdir: pathlib.Path, sample_ptr: int, torch_mod):
+    """Create and validate a native kernel handle under _LOCK; returns _NativeKernel or None."""
+    fname = f"{spec.stem}.zebin"
+    fpath = kdir / fname
+    if not fpath.is_file():
+        _note_fallback(f"missing_zebin:{spec.stem}")
+        return None
+    blob = fpath.read_bytes()
+    entry_name = None
+    if _MANIFEST and isinstance(_MANIFEST.get("kernels"), dict):
+        info = _MANIFEST["kernels"].get(fname)
+        if isinstance(info, dict):
+            if not _manifest_blob_sha_ok(fname, blob):
+                _note_fallback(f"sha256_mismatch:{spec.stem}")
+                _NATIVE_DISABLED_STEMS.add(spec.stem)
+                return None
+            if info.get("entry_name"):
+                entry_name = str(info["entry_name"]).encode("ascii")
+
+    rt = _rt()
+    if rt is None:
+        return None
+    try:
+        _qptr, ze_ctx, _nat, _is_imm = rt._stream_info(torch_mod)
+        ze_dev = rt._device_for_context(ze_ctx, sample_ptr)
+    except Exception as e:
+        _note_exception("resolve_ctx_for_native_create", e)
+        return None
+
+    bbuf = C.create_string_buffer(blob)
+    sizes = spec.sizes
+    sz_arr = (C.c_uint32 * len(sizes))(*sizes)
+    st = C.c_int32(0)
+    h = lib.a770_lb_create_kernel(
+        int(ze_ctx), int(ze_dev), bbuf, len(blob),
+        entry_name, sz_arr, len(sizes), spec.bx, C.byref(st),
+    )
+    if not h or st.value != 0:
+        msg = lib.a770_lb_get_last_error().decode("utf-8", errors="replace")
+        _note_fallback(f"native_create_refused:{spec.stem}:st{st.value}")
+        if _DEBUG_ENV:
+            sys.stderr.write(f"[cuda-a770/esimd_l0] native create refused for {spec.stem}: {msg}\n")
+        if st.value in (-4, -6, -7, -8, -9):
+            _NATIVE_DISABLED_STEMS.add(spec.stem)
+        return None
+
+    lm = C.c_uint32(0)
+    pm = C.c_uint32(0)
+    sm = C.c_uint32(0)
+    lib.a770_lb_kernel_properties(C.c_void_p(h), C.byref(lm), C.byref(pm), C.byref(sm))
+    if sm.value != 0:
+        lib.a770_lb_destroy_kernel(C.c_void_p(h))
+        _note_fallback(f"native_spill_nonzero:{spec.stem}")
+        _NATIVE_DISABLED_STEMS.add(spec.stem)
+        return None
+
+    base = lib.a770_lb_arg_storage(C.c_void_p(h))
+    refs = []
+    for i, ch in enumerate(spec.sig):
+        off = C.c_uint32(0)
+        lib.a770_lb_arg_offset(C.c_void_p(h), i, C.byref(off))
+        addr = base + off.value
+        if ch == "p":
+            refs.append(C.c_uint64.from_address(addr))
+        elif ch == "i":
+            refs.append(C.c_int32.from_address(addr))
+        else:
+            refs.append(C.c_float.from_address(addr))
+    return _NativeKernel(spec.stem, h, refs)
+
+
+def _launch(stem: str, gx: int, vals: tuple, sample_ptr: int, torch_mod) -> bool:
+    """Unified dispatch: native C++ L0 fast path with transparent pure-Python L0 fallback."""
+    global _CUR_STREAM_FN
+    if not _is_enabled() or gx <= 0:
+        return False
+    spec = _KERNEL_SPECS.get(stem)
+
+    with _LOCK:
+        lib = _native_lib() if spec is not None and _native_launch_allowed() else None
+        if lib is not None and stem not in _NATIVE_DISABLED_STEMS:
+            if len(vals) != len(spec.sig):
+                _note_fallback(f"arg_len_mismatch:{stem}")
+                return False
+            try:
+                hk = _NATIVE_HANDLES.get(stem)
+                if hk is None:
+                    kdir = _find_kernel_dir()
+                    if kdir is not None and sample_ptr:
+                        hk = _create_native_kernel(lib, spec, kdir, sample_ptr, torch_mod)
+                        if hk is not None:
+                            _NATIVE_HANDLES[stem] = hk
+                            _STAT["kernels_native_loaded"] += 1
+                if hk is not None:
+                    for r, v in zip(hk.refs, vals):
+                        r.value = v
+                    if _CUR_STREAM_FN is None:
+                        _CUR_STREAM_FN = torch_mod.xpu.current_stream
+                    qptr = _CUR_STREAM_FN().sycl_queue
+                    rc = lib.a770_lb_launch(qptr, hk.h, gx)
+                    if rc == 0:
+                        _STAT["launches_native_total"] += 1
+                        nb = _STAT["launches_native_by_stem"]
+                        nb[stem] = nb.get(stem, 0) + 1
+                        return True
+                    _note_fallback(f"native_launch_rc_{rc}:{stem}")
+                    if rc == -5:
+                        _NATIVE_HANDLES.pop(stem, None)
+                        kdir = _find_kernel_dir()
+                        hk2 = _create_native_kernel(lib, spec, kdir, sample_ptr, torch_mod) if kdir else None
+                        if hk2 is not None:
+                            _NATIVE_HANDLES[stem] = hk2
+                            for r, v in zip(hk2.refs, vals):
+                                r.value = v
+                            qptr2 = _CUR_STREAM_FN().sycl_queue
+                            rc2 = lib.a770_lb_launch(qptr2, hk2.h, gx)
+                            if rc2 == 0:
+                                _STAT["launches_native_total"] += 1
+                                nb = _STAT["launches_native_by_stem"]
+                                nb[stem] = nb.get(stem, 0) + 1
+                                return True
+                        _note_fallback(f"native_ctx_recreate_failed:{stem}")
+                    elif rc == -3:
+                        _NATIVE_DISABLED_STEMS.add(stem)
+            except Exception as e:
+                _note_exception(f"native_launch:{stem}", e)
+
+        rt = _rt()
+        if rt is None or not sample_ptr:
+            return False
+        try:
+            if spec is not None:
+                args = [
+                    (_KIND_TO_NAME[ch], vals[i], 8 if ch == "p" else 4)
+                    for i, ch in enumerate(spec.sig)
+                ]
+                bx = spec.bx
+            else:
+                _note_fallback(f"no_spec:{stem}")
+                return False
+            ok = rt.launch(stem, gx, bx, args, sample_ptr, torch_mod)
+            if ok:
+                _STAT["launches_python_total"] += 1
+                pb = _STAT["launches_python_by_stem"]
+                pb[stem] = pb.get(stem, 0) + 1
+            else:
+                _note_fallback(f"py_launch_false:{stem}")
+            return bool(ok)
+        except Exception as e:
+            _note_exception(f"py_launch:{stem}", e)
+            return False
+
+
 def _rt():
     global _STATE
     if not _is_enabled():
@@ -342,79 +699,67 @@ def _rt():
             return None
         try:
             _STATE = _Runtime(kdir)
-        except Exception:
+        except Exception as e:
+            _note_exception("py_runtime_init", e)
             return None
     return _STATE
-
-
-def _norm_common(x, weight, rows, cols, out, eps, fused_res=None):
-    import torch
-    rt = _rt()
-    if rt is None:
-        return None
-    if x.dtype not in (torch.float16, torch.bfloat16) or weight.dtype != x.dtype:
-        return None
-    if not x.is_contiguous() or not weight.is_contiguous() or not out.is_contiguous():
-        return None
-    if (cols % 8) != 0 or cols <= 0 or rows <= 0 or cols > 32768:
-        return None
-    is_f16 = x.dtype == torch.float16
-    if fused_res is None:
-        stem = "rmsnorm_f16" if is_f16 else "rmsnorm_bf16"
-        args = [("ptr", x.data_ptr(), 8), ("ptr", weight.data_ptr(), 8), ("ptr", out.data_ptr(), 8),
-                ("i32", cols, 4), ("f32", float(eps), 4)]
-        ok = rt.launch(stem, rows, 64, args, x.data_ptr(), torch)
-    else:
-        if fused_res.dtype != x.dtype or not fused_res.is_contiguous():
-            return None
-        stem = "fused_add_rmsnorm_f16" if is_f16 else "fused_add_rmsnorm_bf16"
-        # y_sum -> fused_res (residual), norm_out -> out (input)
-        args = [("ptr", x.data_ptr(), 8), ("ptr", fused_res.data_ptr(), 8), ("ptr", weight.data_ptr(), 8),
-                ("ptr", fused_res.data_ptr(), 8), ("ptr", out.data_ptr(), 8),
-                ("i32", cols, 4), ("f32", float(eps), 4)]
-        ok = rt.launch(stem, rows, 64, args, x.data_ptr(), torch)
-    return ok
 
 
 def try_rmsnorm(input_t, weight_t, eps=1e-6, out=None):
     try:
         import torch
-        if input_t.dtype not in (torch.float16, torch.bfloat16):
+        if input_t.dtype not in (torch.float16, torch.bfloat16) or weight_t.dtype != input_t.dtype:
             return None
         if input_t.requires_grad or weight_t.requires_grad:
             return None
-        if not input_t.is_contiguous():
+        if not input_t.is_contiguous() or not weight_t.is_contiguous() or input_t.ndim < 1:
             return None
         orig_shape = input_t.shape
         cols = int(orig_shape[-1])
         rows = int(input_t.numel()) // cols if cols > 0 else 0
+        if rows <= 0 or cols <= 0 or cols > 32768 or (cols % 8) != 0:
+            return None
         if out is None:
             out_t = torch.empty_like(input_t)
         else:
             if out.dtype != input_t.dtype or out.shape != orig_shape or not out.is_contiguous():
                 return None
             out_t = out
-        ok = _norm_common(input_t, weight_t, rows, cols, out_t, eps, fused_res=None)
+        is_f16 = input_t.dtype == torch.float16
+        stem = "rmsnorm_f16" if is_f16 else "rmsnorm_bf16"
+        ok = _launch(stem, rows, (
+            int(input_t.data_ptr()), int(weight_t.data_ptr()), int(out_t.data_ptr()),
+            int(cols), float(eps),
+        ), int(input_t.data_ptr()), torch)
         return out_t if ok else None
-    except Exception:
+    except Exception as e:
+        _note_exception("try_rmsnorm", e)
         return None
 
 
 def try_fused_add_rmsnorm(input_t, residual_t, weight_t, eps=1e-6) -> bool:
     try:
         import torch
-        if input_t.dtype not in (torch.float16, torch.bfloat16) or residual_t.dtype != input_t.dtype:
+        if input_t.dtype not in (torch.float16, torch.bfloat16) or residual_t.dtype != input_t.dtype or weight_t.dtype != input_t.dtype:
             return False
         if input_t.requires_grad or residual_t.requires_grad or weight_t.requires_grad:
             return False
-        if input_t.shape != residual_t.shape or not input_t.is_contiguous() or not residual_t.is_contiguous():
+        if input_t.shape != residual_t.shape or not input_t.is_contiguous() or not residual_t.is_contiguous() or not weight_t.is_contiguous():
             return False
         cols = int(input_t.shape[-1])
         rows = int(input_t.numel()) // cols if cols > 0 else 0
-        # Outputs: residual_t becomes sum, input_t becomes normalized (matches flashinfer semantics)
-        res = _norm_common(input_t, weight_t, rows, cols, input_t, eps, fused_res=residual_t)
-        return bool(res)
-    except Exception:
+        if rows <= 0 or cols <= 0 or cols > 32768 or (cols % 8) != 0:
+            return False
+        is_f16 = input_t.dtype == torch.float16
+        stem = "fused_add_rmsnorm_f16" if is_f16 else "fused_add_rmsnorm_bf16"
+        x_ptr = int(input_t.data_ptr())
+        res_ptr = int(residual_t.data_ptr())
+        return bool(_launch(stem, rows, (
+            x_ptr, res_ptr, int(weight_t.data_ptr()), res_ptr, x_ptr,
+            int(cols), float(eps),
+        ), x_ptr, torch))
+    except Exception as e:
+        _note_exception("try_fused_add_rmsnorm", e)
         return False
 
 
@@ -437,7 +782,7 @@ def try_sdpa_decode(q, k_cache, v_cache, seq_len: int, max_seq_len: int, scale=N
         if b_k != b or d_k != d or hkv <= 0 or (hq % hkv) != 0:
             return None
         if d != 128:
-            return None  # whitelist D=128 aligned kernels verified on silicon
+            return None
         seq_len = int(seq_len)
         max_seq_len = int(max_seq_len) if max_seq_len and max_seq_len > 0 else seq_len
         if max_seq_len < mseq_k:
@@ -445,26 +790,44 @@ def try_sdpa_decode(q, k_cache, v_cache, seq_len: int, max_seq_len: int, scale=N
         if seq_len <= 0 or seq_len > max_seq_len or (seq_len % 32) != 0:
             return None
         scale_f = 0.0 if (scale is None or float(scale) <= 0.0) else float(scale)
-        rt = _rt()
-        if rt is None:
-            return None
         out = torch.empty_like(q)
         if q.dtype == torch.float16:
-            stem = "sdpa_decode_f16_o1_d128_s4_aligned"
-            bx = 128
+            ok = _launch("sdpa_decode_f16_o1_d128_s4_aligned", b * hq, (
+                int(q.data_ptr()), int(k_cache.data_ptr()), int(v_cache.data_ptr()), int(out.data_ptr()),
+                hq, hkv, seq_len, max_seq_len, float(scale_f),
+            ), int(q.data_ptr()), torch)
         else:
+            rt = _rt()
+            if rt is None:
+                return None
             stem = "sdpa_decode_o1_d128_s16_aligned"
-            bx = 512
-        ok = rt.launch(stem, b * hq, bx, [
-            ("ptr", q.data_ptr(), 8), ("ptr", k_cache.data_ptr(), 8),
-            ("ptr", v_cache.data_ptr(), 8), ("ptr", out.data_ptr(), 8),
-            ("i32", hq, 4), ("i32", hkv, 4), ("i32", seq_len, 4), ("i32", max_seq_len, 4),
-            ("f32", scale_f, 4),
-        ], q.data_ptr(), torch)
+            args = [
+                ("ptr", int(q.data_ptr()), 8), ("ptr", int(k_cache.data_ptr()), 8),
+                ("ptr", int(v_cache.data_ptr()), 8), ("ptr", int(out.data_ptr()), 8),
+                ("i32", hq, 4), ("i32", hkv, 4), ("i32", seq_len, 4), ("i32", max_seq_len, 4),
+                ("f32", scale_f, 4),
+            ]
+            ok = rt.launch(stem, b * hq, 512, args, int(q.data_ptr()), torch)
         return out if ok else None
-    except Exception:
+    except Exception as e:
+        _note_exception("try_sdpa_decode", e)
         return None
 
+
+def _get_cached_indptr_arange(torch_mod, dev, b: int):
+    key = (str(dev), int(b))
+    hit = _INDPTR_ARANGE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    with _LOCK:
+        hit = _INDPTR_ARANGE_CACHE.get(key)
+        if hit is not None:
+            return hit
+        t = torch_mod.arange(0, b + 1, dtype=torch_mod.int32, device=dev).contiguous()
+        if len(_INDPTR_ARANGE_CACHE) >= 32:
+            _INDPTR_ARANGE_CACHE.clear()
+        _INDPTR_ARANGE_CACHE[key] = t
+        return t
 
 
 def try_paged_sdpa_decode(
@@ -479,6 +842,9 @@ def try_paged_sdpa_decode(
     scale=None,
     num_heads_q: int | None = None,
     num_heads_kv: int | None = None,
+    pos_encoding_mode: str = "NONE",
+    rope_scale=None,
+    rope_theta=None,
 ):
     """Zero-host-sync paged decode SDPA using XLUDA's ESIMD kernels on torch's L0 stream.
 
@@ -531,8 +897,8 @@ def try_paged_sdpa_decode(
         idx32 = indices.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
         lpl32 = last_page_len.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
 
-        rt = _rt()
-        if rt is None:
+        pos_str = str(pos_encoding_mode or "NONE").upper()
+        if pos_str not in ("NONE", "ROPE_LLAMA"):
             return None
 
         seq_lens = torch.empty((b,), dtype=torch.int32, device=dev)
@@ -541,33 +907,46 @@ def try_paged_sdpa_decode(
             return None
 
         gx_meta = (b + 63) // 64
-        ok_meta = rt.launch("seq_lens_from_csr", gx_meta, 64, [
-            ("ptr", ip32.data_ptr(), 8),
-            ("ptr", lpl32.data_ptr(), 8),
-            ("ptr", seq_lens.data_ptr(), 8),
-            ("i32", ps, 4),
-            ("i32", b, 4),
-        ], ip32.data_ptr(), torch)
+        ok_meta = _launch("seq_lens_from_csr", gx_meta, (
+            int(ip32.data_ptr()), int(lpl32.data_ptr()), int(seq_lens.data_ptr()), int(ps), int(b),
+        ), int(ip32.data_ptr()), torch)
         if not ok_meta:
             return None
 
+        q_eff = q
+        if pos_str == "ROPE_LLAMA":
+            r_scale = 1.0 if rope_scale is None else float(rope_scale)
+            r_theta = 1e4 if rope_theta is None else float(rope_theta)
+            if r_scale <= 0.0 or r_theta <= 0.0:
+                return None
+            pos_q = (seq_lens - 1).clamp(min=0).to(torch.int32).contiguous()
+            indptr_q = _get_cached_indptr_arange(torch, dev, b)
+            inv_c = _get_cached_inv_freq(torch, dev, d // 2, r_theta, r_scale, False)
+            q_rot = torch.empty_like(q)
+            if q_rot.data_ptr() & 63:
+                return None
+            gx_rope = (b * hq + 63) // 64
+            q_ptr = int(q.data_ptr())
+            ok_rope = _launch("rope_packed_f16", gx_rope, (
+                q_ptr, q_ptr, int(q_rot.data_ptr()), int(q_rot.data_ptr()),
+                int(indptr_q.data_ptr()), int(pos_q.data_ptr()), int(inv_c.data_ptr()),
+                int(b), int(hq), int(0), int(d), int(d),
+                int(0), int(0), int(1), int(b),
+            ), q_ptr, torch)
+            if not ok_rope:
+                return None
+            q_eff = q_rot
+
         stem = "paged_decode_f16_d128" if d == 128 else "paged_decode_f16_d64"
-        ok = rt.launch(stem, b * hq, 64, [
-            ("ptr", q.data_ptr(), 8),
-            ("ptr", k_cache.data_ptr(), 8),
-            ("ptr", v_cache.data_ptr(), 8),
-            ("ptr", out.data_ptr(), 8),
-            ("ptr", seq_lens.data_ptr(), 8),
-            ("ptr", ip32.data_ptr(), 8),
-            ("ptr", idx32.data_ptr(), 8),
-            ("i32", ps, 4),
-            ("i32", layout_is_hnd, 4),
-            ("i32", hq, 4),
-            ("i32", hkv, 4),
-            ("f32", scale_f, 4),
-        ], q.data_ptr(), torch)
+        qe_ptr = int(q_eff.data_ptr())
+        ok = _launch(stem, b * hq, (
+            qe_ptr, int(k_cache.data_ptr()), int(v_cache.data_ptr()), int(out.data_ptr()),
+            int(seq_lens.data_ptr()), int(ip32.data_ptr()), int(idx32.data_ptr()),
+            int(ps), int(layout_is_hnd), int(hq), int(hkv), float(scale_f),
+        ), qe_ptr, torch)
         return out if ok else None
-    except Exception:
+    except Exception as e:
+        _note_exception("try_paged_sdpa_decode", e)
         return None
 
 
@@ -589,17 +968,12 @@ def _try_gated_mul(stem, input_t, out):
             if out.dtype != torch.float16 or tuple(out.shape) != out_shape or not out.is_contiguous():
                 return None
             out_t = out
-        rt = _rt()
-        if rt is None:
-            return None
-        ok = rt.launch(stem, rows, 64, [
-            ("ptr", input_t.data_ptr(), 8),
-            ("ptr", out_t.data_ptr(), 8),
-            ("i32", cols, 4),
-            ("i32", 2 * cols, 4),
-        ], input_t.data_ptr(), torch)
+        ok = _launch(stem, rows, (
+            int(input_t.data_ptr()), int(out_t.data_ptr()), int(cols), int(2 * cols),
+        ), int(input_t.data_ptr()), torch)
         return out_t if ok else None
-    except Exception:
+    except Exception as e:
+        _note_exception(f"gated_mul:{stem}", e)
         return None
 
 
@@ -609,3 +983,118 @@ def try_silu_and_mul(input_t, out=None):
 
 def try_gelu_and_mul(input_t, out=None):
     return _try_gated_mul("gelu_and_mul_f16", input_t, out)
+
+
+def _get_cached_inv_freq(torch_mod, dev, half: int, theta: float, scale: float, is_llama31: bool,
+                         low_f: float = 1.0, high_f: float = 4.0, old_ctx: float = 8192.0):
+    key = (str(dev), int(half), float(theta), float(scale), bool(is_llama31),
+           float(low_f), float(high_f), float(old_ctx))
+    with _LOCK:
+        hit = _INV_FREQ_CACHE.get(key)
+        if hit is not None:
+            return hit
+    inv = 1.0 / (float(theta) ** (torch_mod.arange(0, half, device=dev, dtype=torch_mod.float32) / float(half)))
+    if not is_llama31:
+        out_v = inv / float(scale)
+    else:
+        low_wl = float(old_ctx) / float(low_f)
+        high_wl = float(old_ctx) / float(high_f)
+        wavelen = (2.0 * math.pi) / inv
+        inv_scaled = inv / float(scale)
+        denom = max(float(high_f) - float(low_f), 1e-12)
+        smooth = (float(old_ctx) / wavelen - float(low_f)) / denom
+        inv_smooth = (1.0 - smooth) * inv_scaled + smooth * inv
+        out_v = torch_mod.where(wavelen < high_wl, inv, inv_smooth)
+        out_v = torch_mod.where(wavelen > low_wl, inv_scaled, out_v)
+    out_v = out_v.contiguous()
+    with _LOCK:
+        if len(_INV_FREQ_CACHE) >= _INV_FREQ_MAX:
+            oldest_key = next(iter(_INV_FREQ_CACHE))
+            _INV_FREQ_CACHE.pop(oldest_key, None)
+        _INV_FREQ_CACHE[key] = out_v
+    return out_v
+
+
+def _try_rope_common(q, k, indptr, offsets, rotary_dim, interleave, rope_scale, rope_theta,
+                     is_llama31=False, low_freq_factor=1.0, high_freq_factor=4.0, old_context_len=8192):
+    try:
+        import torch
+        if q.dtype != torch.float16 or k.dtype != torch.float16:
+            return None
+        if q.requires_grad or k.requires_grad:
+            return None
+        if q.ndim != 3 or k.ndim != 3 or not q.is_contiguous() or not k.is_contiguous():
+            return None
+        if q.device.type != "xpu" or k.device.type != "xpu":
+            return None
+        total, hq, d = (int(v) for v in q.shape)
+        k_tok, hkv, dk = (int(v) for v in k.shape)
+        if k_tok != total or dk != d or total <= 0 or hq <= 0 or hkv <= 0 or d <= 0:
+            return None
+        d_rot = d if rotary_dim is None else int(rotary_dim)
+        if d_rot <= 0 or d_rot > d or (d_rot % 2) != 0:
+            return None
+        theta_f = float(rope_theta)
+        scale_f = float(rope_scale)
+        if theta_f <= 0.0 or scale_f <= 0.0:
+            return None
+
+        if indptr.ndim != 1 or int(indptr.numel()) < 2:
+            return None
+        batch_size = int(indptr.numel()) - 1
+        dev = q.device
+        ip32 = indptr.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+
+        offs_c = None
+        if isinstance(offsets, torch.Tensor):
+            offs_t = offsets.to(device=dev, dtype=torch.int32, non_blocking=True)
+            if offs_t.dim() == 0:
+                offsets_mode = 2
+                offs_c = offs_t.contiguous()
+                offs_ptr = int(offs_c.data_ptr())
+                off_val = 0
+            elif offs_t.dim() == 1 and int(offs_t.numel()) >= batch_size:
+                offs_c = offs_t.contiguous()
+                offsets_mode = 1
+                offs_ptr = int(offs_c.data_ptr())
+                off_val = 0
+            else:
+                return None
+        else:
+            offsets_mode = 0
+            off_val = int(offsets)
+            offs_ptr = int(ip32.data_ptr())
+
+        half = d_rot // 2
+        inv_c = _get_cached_inv_freq(
+            torch, dev, half, theta_f, scale_f, bool(is_llama31),
+            float(low_freq_factor), float(high_freq_factor), float(old_context_len),
+        )
+
+        oq = torch.empty_like(q)
+        ok = torch.empty_like(k)
+        gx = (total * (hq + hkv) + 63) // 64
+        vals = (
+            int(q.data_ptr()), int(k.data_ptr()), int(oq.data_ptr()), int(ok.data_ptr()),
+            int(ip32.data_ptr()), int(offs_ptr), int(inv_c.data_ptr()),
+            int(total), int(hq), int(hkv), int(d), int(d_rot),
+            int(1 if interleave else 0), int(off_val), int(offsets_mode), int(batch_size),
+        )
+        ok_l = _launch("rope_packed_f16", gx, vals, int(q.data_ptr()), torch)
+        return (oq, ok) if ok_l else None
+    except Exception as e:
+        _note_exception("try_rope", e)
+        return None
+
+
+def try_apply_rope(q, k, indptr, offsets, rotary_dim=None, interleave=False, rope_scale=1.0, rope_theta=1e4):
+    return _try_rope_common(q, k, indptr, offsets, rotary_dim, interleave, rope_scale, rope_theta, is_llama31=False)
+
+
+def try_apply_llama31_rope(q, k, indptr, offsets, rotary_dim=None, interleave=False, rope_scale=8.0,
+                           rope_theta=5e5, low_freq_factor=1.0, high_freq_factor=4.0, old_context_len=8192):
+    return _try_rope_common(
+        q, k, indptr, offsets, rotary_dim, interleave, rope_scale, rope_theta,
+        is_llama31=True, low_freq_factor=low_freq_factor, high_freq_factor=high_freq_factor,
+        old_context_len=old_context_len,
+    )

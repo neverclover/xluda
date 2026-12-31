@@ -151,6 +151,13 @@
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS19GeluAndMulF16Kernel",
       "num_args": 4
+    },
+    "rope_packed_f16.zebin": {
+      "sha256": "e2441c44047356eae53c001715569152b954ecc0880a764d69fd8d6ca741728d",
+      "bytes": 24624,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS19RopePackedF16Kernel",
+      "num_args": 16
     }
   },
   "custom_kernel_sources": "src/esimd_kernels (XLUDA paged decode ESIMD; math reference Aurex MIT, scripts/build_esimd_kernels.py)"

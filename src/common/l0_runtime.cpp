@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -523,11 +524,22 @@ struct a770_stream_s {
     }
 };
 
+struct EventGenState {
+    EventSlot sig_slot{};
+    std::vector<EventSlot> tracks;
+    uint32_t refs = 0;
+    DeviceState* dev = nullptr;
+};
+
 struct a770_event_s {
-    EventSlot slot;
+    EventSlot slot; /* legacy mirror of current published slot, kept in sync for debug */
+    DeviceState* dev = nullptr;
     unsigned int flags = 0;
-    std::atomic<bool> recorded{false};
+    bool timing = false;
     std::atomic<a770_stream_t> last_stream{nullptr};
+    std::list<EventGenState> gens;
+    std::list<EventGenState>::iterator cur_it;
+    bool has_cur = false;
 };
 
 struct a770_module_s {
@@ -2889,24 +2901,135 @@ A770_CORE_API int a770_stream_synchronize(a770_stream_t stream) {
     return ze_to_status(res);
 }
 
+namespace {
+
+std::recursive_mutex g_ev_gen_mu;
+std::list<EventGenState> g_deferred_event_gens;
+
+inline bool ev_slot_signaled(const EventSlot& s) {
+    return s.ze_ev != nullptr && zeEventQueryStatus(s.ze_ev) == ZE_RESULT_SUCCESS;
+}
+
+bool ev_gen_retireable_locked(const EventGenState& g) {
+    if (g.refs != 0) return false;
+    if (!ev_slot_signaled(g.sig_slot)) return false;
+    for (const auto& tr : g.tracks) {
+        if (!ev_slot_signaled(tr)) return false;
+    }
+    return true;
+}
+
+void ev_release_gen_slots_locked(const EventGenState& g) {
+    if (!g.dev) return;
+    if (g.sig_slot.ze_ev) g.dev->events.release(g.sig_slot);
+    for (const auto& tr : g.tracks) {
+        if (tr.ze_ev) g.dev->events.release(tr);
+    }
+}
+
+void sweep_deferred_event_gens_locked() {
+    for (auto it = g_deferred_event_gens.begin(); it != g_deferred_event_gens.end();) {
+        if (ev_gen_retireable_locked(*it)) {
+            ev_release_gen_slots_locked(*it);
+            it = g_deferred_event_gens.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void reap_event_retired_locked(a770_event_s* e, std::list<EventGenState>::iterator stop_it) {
+    DeviceState* dev = e->dev;
+    auto it = e->gens.begin();
+    while (it != stop_it) {
+        if (ev_gen_retireable_locked(*it)) {
+            ev_release_gen_slots_locked(*it);
+            it = e->gens.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+} // namespace
+
+/*
+ * CUDA events have monotonic snapshot semantics: StreamWaitEvent captures the value of the event
+ * at call time, and later EventRecord calls must NOT reset or reuse the backing L0 handle while
+ * prior cross-stream waits or signals can still reference it. Resetting a shared ze_event_handle_t
+ * under outstanding WaitOnEvents deadlocks the GPU queue (observed under multi-stream stress).
+ *
+ * Design:
+ *  - Each record acquires a fresh EventSlot from EventManager, submits its signal and force-flushes
+ *    BEFORE publishing it as the current snapshot generation. No host blocking in record.
+ *  - Each StreamWaitEvent waits on the currently published handle and immediately appends a fresh
+ *    non-timing track event signal on the same stream (then force-flushes). When track signals,
+ *    that stream has provably passed its WaitOnEvents on the snapshot handle.
+ *  - Retired generations are returned to EventManager only when non-blocking queries confirm
+ *    sig signaled AND all track handles signaled AND refs == 0. Until then pool acquire can never
+ *    reset a handle referenced by in-flight or unsubmitted GPU commands.
+ */
 A770_CORE_API int a770_stream_wait_event(a770_stream_t stream, a770_event_t event) {
-    if (!event || !event->slot.ze_ev) return CUDA_ERROR_INVALID_HANDLE;
+    if (!event) return CUDA_ERROR_INVALID_HANDLE;
     auto& rt = Runtime::instance();
     int rc = rt.ensure_init();
     if (rc != CUDA_SUCCESS) return rc;
-    a770_stream_t s = resolve_stream(rt, stream, event->slot.device_index);
+    int fb_dev = event->dev ? event->dev->index : -1;
+    a770_stream_t s = resolve_stream(rt, stream, fb_dev);
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_HANDLE;
-    if (!event->recorded.load(std::memory_order_acquire)) return CUDA_SUCCESS;
-    ze_event_handle_t ev = event->slot.ze_ev;
-    std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl;
-    ze_result_t res = s->prepare_append_locked(cl);
-    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
-    res = zeCommandListAppendWaitOnEvents(cl, 1, &ev);
-    if (res == ZE_RESULT_SUCCESS) {
-        s->note_appended_locked();
+
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    sweep_deferred_event_gens_locked();
+    if (!event->has_cur) {
+        return CUDA_SUCCESS; /* CUDA: wait on never-recorded event completes immediately */
     }
-    return ze_to_status(res);
+    DeviceState* dev = event->dev ? event->dev : rt.get_device(s->device_index);
+    if (!dev) return CUDA_ERROR_INVALID_DEVICE;
+
+    EventSlot tr;
+    if (!dev->events.acquire(dev->ze_ctx, dev->ze_device, dev->index, false, tr)) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    ze_event_handle_t sig_h = event->cur_it->sig_slot.ze_ev;
+    ze_result_t res = ZE_RESULT_SUCCESS;
+    bool wait_appended = false;
+    bool sig_appended = false;
+    {
+        std::lock_guard<std::mutex> rlk(s->ring_mu);
+        ze_command_list_handle_t cl = nullptr;
+        res = s->prepare_append_locked(cl);
+        if (res == ZE_RESULT_SUCCESS) {
+            res = zeCommandListAppendWaitOnEvents(cl, 1, &sig_h);
+            wait_appended = (res == ZE_RESULT_SUCCESS);
+            if (wait_appended) {
+                res = zeCommandListAppendSignalEvent(cl, tr.ze_ev);
+                sig_appended = (res == ZE_RESULT_SUCCESS);
+            }
+            if (res == ZE_RESULT_SUCCESS) {
+                s->note_appended_locked(/*force_flush=*/true);
+            }
+        }
+    }
+
+    if (res == ZE_RESULT_SUCCESS && sig_appended) {
+        event->cur_it->tracks.push_back(tr);
+        return CUDA_SUCCESS;
+    }
+
+    if (wait_appended) {
+        /* Ensure the partially appended WaitOnEvents is submitted and completed on GPU before
+         * sig_h could ever become re-usable, and release tr only after host completion. */
+        {
+            std::lock_guard<std::mutex> rlk(s->ring_mu);
+            s->note_appended_locked(/*force_flush=*/true);
+        }
+        s->sync_full();
+    }
+    zeEventHostSignal(tr.ze_ev);
+    zeEventHostSynchronize(tr.ze_ev, UINT64_MAX);
+    dev->events.release(tr);
+    return ze_to_status(res != ZE_RESULT_SUCCESS ? res : ZE_RESULT_ERROR_UNKNOWN);
 }
 
 A770_CORE_API int a770_event_create(int device_index, unsigned int flags, a770_event_t* out_event) {
@@ -2919,103 +3042,144 @@ A770_CORE_API int a770_event_create(int device_index, unsigned int flags, a770_e
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
 
     bool timing = (flags & CU_EVENT_DISABLE_TIMING) == 0;
-    EventSlot slot;
-    if (!dev->events.acquire(dev->ze_ctx, dev->ze_device, dev->index, timing, slot)) {
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
     auto* ev = new a770_event_s();
-    ev->slot = slot;
+    ev->dev = dev;
     ev->flags = flags;
+    ev->timing = timing;
+    ev->has_cur = false;
+
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    sweep_deferred_event_gens_locked();
     *out_event = ev;
     return CUDA_SUCCESS;
 }
 
 A770_CORE_API int a770_event_destroy(a770_event_t event) {
     if (!event) return CUDA_SUCCESS;
-    auto& rt = Runtime::instance();
-    DeviceState* dev = rt.get_device(event->slot.device_index);
-    if (dev) {
-        dev->events.release(event->slot);
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    if (!event->gens.empty()) {
+        /* std::list::splice preserves iterators: in-flight synchronize refs remain valid */
+        g_deferred_event_gens.splice(g_deferred_event_gens.end(), event->gens);
     }
+    event->has_cur = false;
+    sweep_deferred_event_gens_locked();
     delete event;
     return CUDA_SUCCESS;
 }
 
 A770_CORE_API int a770_event_record(a770_event_t event, a770_stream_t stream) {
-    if (!event || !event->slot.ze_ev) return CUDA_ERROR_INVALID_HANDLE;
+    if (!event) return CUDA_ERROR_INVALID_HANDLE;
     auto& rt = Runtime::instance();
     int rc = rt.ensure_init();
     if (rc != CUDA_SUCCESS) return rc;
-    a770_stream_t s = resolve_stream(rt, stream, event->slot.device_index);
+    DeviceState* dev = event->dev ? event->dev : rt.get_device(rt.current_device_index());
+    if (!dev) return CUDA_ERROR_INVALID_DEVICE;
+    a770_stream_t s = resolve_stream(rt, stream, dev->index);
     if (!s || !s->cmdlist) return CUDA_ERROR_INVALID_HANDLE;
 
-    /* If event was previously recorded and might still be in flight on the GPU,
-     * wait for its prior signal before calling zeEventHostReset so we never race the GPU. */
-    if (event->recorded.load(std::memory_order_acquire)) {
-        if (zeEventQueryStatus(event->slot.ze_ev) == ZE_RESULT_NOT_READY) {
-            zeEventHostSynchronize(event->slot.ze_ev, UINT64_MAX);
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    sweep_deferred_event_gens_locked();
+
+    EventSlot new_slot;
+    if (!dev->events.acquire(dev->ze_ctx, dev->ze_device, dev->index, event->timing, new_slot)) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+
+    ze_result_t res = ZE_RESULT_SUCCESS;
+    bool append_ok = false;
+    {
+        std::lock_guard<std::mutex> rlk(s->ring_mu);
+        ze_command_list_handle_t cl = nullptr;
+        res = s->prepare_append_locked(cl);
+        if (res == ZE_RESULT_SUCCESS) {
+            if (!new_slot.timing && s->in_order) {
+                res = zeCommandListAppendSignalEvent(cl, new_slot.ze_ev);
+            } else {
+                res = zeCommandListAppendBarrier(cl, new_slot.ze_ev, 0, nullptr);
+            }
+            append_ok = (res == ZE_RESULT_SUCCESS);
+            if (append_ok) {
+                s->note_appended_locked(/*force_flush=*/true);
+            }
         }
     }
 
-    std::lock_guard<std::mutex> lk(s->ring_mu);
-    ze_command_list_handle_t cl;
-    ze_result_t res = s->prepare_append_locked(cl);
-    if (res != ZE_RESULT_SUCCESS) return ze_to_status(res);
-    zeEventHostReset(event->slot.ze_ev);
-    if (!event->slot.timing && s->in_order) {
-        res = zeCommandListAppendSignalEvent(cl, event->slot.ze_ev);
-    } else {
-        // Barrier guarantees kernel timestamps and memory visibility across streams
-        res = zeCommandListAppendBarrier(cl, event->slot.ze_ev, 0, nullptr);
+    if (!append_ok) {
+        zeEventHostSignal(new_slot.ze_ev);
+        zeEventHostSynchronize(new_slot.ze_ev, UINT64_MAX);
+        dev->events.release(new_slot);
+        return ze_to_status(res != ZE_RESULT_SUCCESS ? res : ZE_RESULT_ERROR_UNKNOWN);
     }
-    if (res == ZE_RESULT_SUCCESS) {
-        event->last_stream.store(s, std::memory_order_relaxed);
-        event->recorded.store(true, std::memory_order_release);
-        /* Immediately flush ring so zeEventQueryStatus / zeEventHostSynchronize / cross-stream wait never stall */
-        s->note_appended_locked(/*force_flush=*/true);
+
+    event->gens.emplace_back();
+    event->gens.back().sig_slot = new_slot;
+    event->gens.back().dev = dev;
+    auto new_it = event->gens.end();
+    --new_it;
+    event->cur_it = new_it;
+    event->has_cur = true;
+    event->last_stream.store(s, std::memory_order_relaxed);
+    if (event->gens.size() > 1) {
+        reap_event_retired_locked(event, event->cur_it);
     }
-    return ze_to_status(res);
+    return CUDA_SUCCESS;
 }
 
 A770_CORE_API int a770_event_query(a770_event_t event) {
-    if (!event || !event->slot.ze_ev) return -1;
-    if (!event->recorded.load(std::memory_order_acquire)) return 0; // CUDA: unrecorded event is complete
-    ze_result_t res = zeEventQueryStatus(event->slot.ze_ev);
+    if (!event) return -1;
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    if (!event->has_cur) return 0; /* CUDA: unrecorded event is complete */
+    ze_result_t res = zeEventQueryStatus(event->cur_it->sig_slot.ze_ev);
     if (res == ZE_RESULT_SUCCESS) return 0;
     if (res == ZE_RESULT_NOT_READY) return 1;
     return -1;
 }
 
 A770_CORE_API int a770_event_synchronize(a770_event_t event) {
-    if (!event || !event->slot.ze_ev) return CUDA_ERROR_INVALID_HANDLE;
-    if (!event->recorded.load(std::memory_order_acquire)) return CUDA_SUCCESS;
-    ze_result_t res = zeEventHostSynchronize(event->slot.ze_ev, UINT64_MAX);
+    if (!event) return CUDA_ERROR_INVALID_HANDLE;
+    ze_event_handle_t h = nullptr;
+    std::list<EventGenState>::iterator git;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+        if (!event->has_cur) return CUDA_SUCCESS;
+        git = event->cur_it;
+        git->refs++;
+        h = git->sig_slot.ze_ev;
+    }
+    ze_result_t res = zeEventHostSynchronize(h, UINT64_MAX);
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+        git->refs--;
+        sweep_deferred_event_gens_locked();
+        /* Safe to reap retired nodes of event only via global sweep; current list nodes stay until next record */
+    }
     return ze_to_status(res);
 }
 
 A770_CORE_API int a770_event_elapsed_ms(a770_event_t start, a770_event_t end, float* out_ms) {
     if (!start || !end || !out_ms) return CUDA_ERROR_INVALID_VALUE;
     *out_ms = 0.0f;
-    if (!start->slot.timing || !end->slot.timing) return CUDA_ERROR_INVALID_HANDLE;
-    if (!start->recorded.load(std::memory_order_acquire) || !end->recorded.load(std::memory_order_acquire)) {
-        return CUDA_ERROR_INVALID_HANDLE;
-    }
-
     auto& rt = Runtime::instance();
-    DeviceState* dev = rt.get_device(start->slot.device_index);
+    std::lock_guard<std::recursive_mutex> lk(g_ev_gen_mu);
+    if (!start->has_cur || !end->has_cur) return CUDA_ERROR_INVALID_HANDLE;
+    if (!start->timing || !end->timing) return CUDA_ERROR_INVALID_HANDLE;
+
+    DeviceState* dev = start->dev ? start->dev : rt.get_device(start->slot.device_index);
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
 
-    ze_result_t sres = zeEventQueryStatus(start->slot.ze_ev);
-    ze_result_t eres = zeEventQueryStatus(end->slot.ze_ev);
+    ze_event_handle_t hs = start->cur_it->sig_slot.ze_ev;
+    ze_event_handle_t he = end->cur_it->sig_slot.ze_ev;
+    ze_result_t sres = zeEventQueryStatus(hs);
+    ze_result_t eres = zeEventQueryStatus(he);
     if (sres == ZE_RESULT_NOT_READY || eres == ZE_RESULT_NOT_READY) return CUDA_ERROR_NOT_READY;
     if (sres != ZE_RESULT_SUCCESS) return ze_to_status(sres);
     if (eres != ZE_RESULT_SUCCESS) return ze_to_status(eres);
 
     ze_kernel_timestamp_result_t ts_start = {};
     ze_kernel_timestamp_result_t ts_end = {};
-    sres = zeEventQueryKernelTimestamp(start->slot.ze_ev, &ts_start);
+    sres = zeEventQueryKernelTimestamp(hs, &ts_start);
     if (sres != ZE_RESULT_SUCCESS) return ze_to_status(sres);
-    eres = zeEventQueryKernelTimestamp(end->slot.ze_ev, &ts_end);
+    eres = zeEventQueryKernelTimestamp(he, &ts_end);
     if (eres != ZE_RESULT_SUCCESS) return ze_to_status(eres);
 
     uint64_t t0 = ts_start.global.kernelEnd ? ts_start.global.kernelEnd : ts_start.global.kernelStart;
