@@ -113,10 +113,10 @@ $origAuto = $env:CUDA_A770_AUTO_ENABLE
 $origDisable = $env:CUDA_A770_DISABLE
 $pyExe = '{ctx.venv_python}'
 if (-not (Test-Path $pyExe)) {{ $pyExe = 'python' }}
-$probeCode = 'import cuda_a770; print("XLUDA_CHILD_ENABLED=" + str(cuda_a770.is_enabled()))'
+$probeCode = 'import cuda_a770; print(1000 + int(cuda_a770.is_enabled()))'
 $env:PYTHONDONTWRITEBYTECODE = '1'
 cuda-a770-on -Quiet
-$onStatus = (cuda-a770-status | Out-String)
+$onStatus = (cuda-a770-status *>&1 | Out-String)
 $onActive = ($env:CUDA_A770_AUTO_ENABLE -eq '1') -and ($env:PATH -ne $origPath) -and (-not $env:CUDA_A770_DISABLE)
 cuda-a770-off -Quiet
 $pathRestored = ($env:PATH -ceq $origPath)
@@ -124,11 +124,11 @@ $capRestored = ($env:CUDA_A770_COMPUTE_CAP -eq $origCap)
 $autoRestored = ($env:CUDA_A770_AUTO_ENABLE -eq $origAuto)
 $disableSetOnOff = ($env:CUDA_A770_DISABLE -eq '1')
 $offChildOut = (& $pyExe -B -X utf8 -c $probeCode 2>$null | Out-String)
-$offChildDisabled = ($offChildOut -match 'XLUDA_CHILD_ENABLED=False')
+$offChildDisabled = ($offChildOut.Trim() -eq '1000')
 [Environment]::SetEnvironmentVariable('CUDA_A770_DISABLE', $null, 'Process')
 $env:CUDA_A770_AUTO_ENABLE = '0'
 $auto0ChildOut = (& $pyExe -B -X utf8 -c $probeCode 2>$null | Out-String)
-$auto0ChildDisabled = ($auto0ChildOut -match 'XLUDA_CHILD_ENABLED=False')
+$auto0ChildDisabled = ($auto0ChildOut.Trim() -eq '1000')
 [Environment]::SetEnvironmentVariable('CUDA_A770_AUTO_ENABLE', $origAuto, 'Process')
 cuda-a770-on -Quiet
 $reactivateOk = (($env:CUDA_A770_AUTO_ENABLE -eq '1') -and (-not $env:CUDA_A770_DISABLE))
@@ -147,7 +147,7 @@ $env:PATH = $origPath
   reactivate_ok = $reactivateOk
   orig_len = $origPath.Length
   final_len = $env:PATH.Length
-  status_has_active = ($onStatus -match 'ACTIVE|ENABLED|ON')
+  status_has_active = ($onActive -and ($onStatus -match 'Session Active'))
 }} | ConvertTo-Json -Compress
 """
         r_ps = run_subprocess(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script], env=fresh_env, timeout=30.0)

@@ -13,6 +13,14 @@ Architecture (two-tier, both sharing the same precompiled DG2 ESIMD/Aurex .zebin
 
 All public ``try_*`` functions enforce strict whitelists and return ``None``/``False`` on mismatch
 so callers transparently fall back to their PyTorch reference implementation.
+Coverage & launch parameters: all 35 shipped `.zebin` binaries are registered in ``_KERNEL_SPECS``
+(flat ``p``/``i``/``f`` signatures, ``bx`` in 1..1024 on the native launcher, which still validates
+``zeKernelSetGroupSize``, ``numKernelArgs`` and ``spill == 0``); both native and Python L0 paths
+verify `.zebin` SHA-256 against ``manifest.json`` before first load per stem. Explicit whitelisted
+wrappers ``try_layernorm`` / ``try_softmax`` / ``try_gemv`` (and ``try_rmsnorm``) require
+``device.type == 'xpu'`` and return ``None`` for CPU tensors. Their per-process env switches
+``CUDA_A770_ESIMD_LN``, ``CUDA_A770_ESIMD_SOFTMAX``, ``CUDA_A770_ESIMD_GEMV`` and
+``CUDA_A770_ESIMD_NATIVE_LAUNCH`` are read once per process (cached), default enabled.
 Observability: ``get_stats()`` returns per-path launch counters, fallback reasons and errors.
 Set ``CUDA_A770_ESIMD_DEBUG=1`` to print concise internal exception traces to stderr.
 """

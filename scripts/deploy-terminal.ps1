@@ -411,7 +411,7 @@ function global:cuda-a770-status {
         }
     }
 
-    # P0.5: Active Routing & Workarounds panel (bounded <=4s subprocess, never throws, cached probes by default).
+    # P0.5: Active Routing & Workarounds panel (bounded subprocess: 8s cached / 30s live probes, never throws).
     try {
         if (Test-Path `$script:_CUDA_A770_VENV_PYTHON) {
             `$pyLines = @(
@@ -440,16 +440,21 @@ function global:cuda-a770-status {
             `$psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
             `$psi.UseShellExecute = `$false
             `$psi.RedirectStandardOutput = `$true
-            `$psi.RedirectStandardError = `$true
+            `$psi.RedirectStandardError = `$false
             `$psi.CreateNoWindow = `$true
             `$psi.EnvironmentVariables['PYTHONWARNINGS'] = 'ignore'
             `$psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+            `$psi.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
+            `$psi.EnvironmentVariables['PYTHONPATH'] = (Join-Path `$script:_CUDA_A770_ROOT 'python')
             if (`$LiveProbes) { `$psi.EnvironmentVariables['CUDA_A770_STATUS_LIVE_PROBES'] = '1' }
             `$proc = New-Object System.Diagnostics.Process
             `$proc.StartInfo = `$psi
             `$null = `$proc.Start()
-            if (`$proc.WaitForExit(4000)) {
-                `$out = `$proc.StandardOutput.ReadToEnd()
+            `$timeoutMs = 8000
+            if (`$LiveProbes) { `$timeoutMs = 30000 }
+            `$outTask = `$proc.StandardOutput.ReadToEndAsync()
+            if (`$proc.WaitForExit(`$timeoutMs)) {
+                `$out = `$outTask.Result
                 foreach (`$line in (`$out -split '\r?\n')) {
                     if (`$line.StartsWith('XLUDA_PANEL_JSON=')) {
                         `$j = `$line.Substring(17) | ConvertFrom-Json
@@ -472,7 +477,7 @@ function global:cuda-a770-status {
                 }
             } else {
                 try { `$proc.Kill() } catch {}
-                Write-Host "Active Routing & Workarounds: (query timed out after 4s; use -LiveProbes for fresh probes or check python env)"
+                Write-Host ("Active Routing & Workarounds: (query timed out after {0}s; use -LiveProbes or check python env)" -f (`$timeoutMs / 1000))
             }
             `$proc.Dispose()
         }

@@ -90,9 +90,9 @@ def default_probe_fingerprint() -> dict:
 
 
 def default_cache_dir() -> Path:
-    base = os.environ.get("CUDA_A770_CACHE_DIR")
+    base = os.environ.get("CUDA_A770_PROBE_CACHE_DIR")
     if base:
-        return Path(base) / "probes"
+        return Path(base)
     local = os.environ.get("LOCALAPPDATA")
     if local:
         return Path(local) / "cuda-a770" / "cache" / "probes"
