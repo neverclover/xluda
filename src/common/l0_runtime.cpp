@@ -627,6 +627,29 @@ static void kernel_release(a770_kernel_t kernel) {
     module_release(mod);
 }
 
+struct DeviceState;
+
+struct LowVaSlab {
+    void* base = nullptr;
+    size_t size = 0;
+    ze_physical_mem_handle_t phys = nullptr;
+    int device_index = 0;
+    std::map<uintptr_t, size_t> free_blocks; // offset (from slab base) -> length
+};
+
+struct LowVaChunk {
+    uintptr_t slab_key = 0;
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+extern "C" {
+bool low_va_device_alloc(DeviceState* dev, size_t bytes, void** out_ptr);
+bool low_va_free_chunk(DeviceState* dev, void* base_ptr);
+bool low_va_is_tracked(DeviceState* dev, void* base_ptr);
+void low_va_reset_device(DeviceState* dev);
+}
+
 struct DeviceState {
     int index = 0;
     ze_driver_handle_t ze_driver = nullptr;
@@ -637,6 +660,11 @@ struct DeviceState {
     double tick_to_ns = 1.0;
     uint64_t timestamp_mask = ~0ULL;
     size_t vmm_page_size = kDefaultVmmPageSize;
+
+    std::mutex low_va_mu;
+    std::map<uintptr_t, LowVaSlab> low_va_slabs;
+    std::unordered_map<uintptr_t, LowVaChunk> low_va_chunks;
+    uint64_t low_va_hint_cursor = 0x10000000000ULL;
 
     a770_device_info_t info = {};
     SysmanState sysman;
@@ -1459,8 +1487,13 @@ struct Runtime {
             }
         }
         for (const auto& r : remaining) {
+            if (low_va_is_tracked(dev, r.base_ptr)) {
+                low_va_free_chunk(dev, r.base_ptr);
+                continue;
+            }
             zeMemFree(dev->ze_ctx, r.base_ptr);
         }
+        low_va_reset_device(dev);
         dev->tracked_device_bytes.store(0, std::memory_order_relaxed);
         dev->live_device_usm_count.store(0, std::memory_order_relaxed);
         dev->live_host_usm_count.store(0, std::memory_order_relaxed);
@@ -1537,8 +1570,9 @@ struct Runtime {
                 dev.sycl_ctx.reset();
             }
 
-            // 5. Destroy ze_context
+            // 5. Destroy ze_context (release low-VA VMM mappings & physical handles first)
             if (dev.ze_ctx) {
+                low_va_reset_device(&dev);
                 zeContextDestroy(dev.ze_ctx);
                 dev.ze_ctx = nullptr;
             }
@@ -2161,6 +2195,204 @@ A770_CORE_API void a770_sycl_sync_stream(a770_stream_t stream) {
 }
 
 /* Memory (USM Device / Host Pinned / Shared Managed) */
+static bool low_va_alloc_enabled() {
+    static const int enabled = []() -> int {
+        char* buf = nullptr;
+        size_t len = 0;
+        int off = 0;
+        if (_dupenv_s(&buf, &len, "CUDA_A770_LOW_VA_DEVICE_ALLOC") == 0 && buf != nullptr) {
+            if (buf[0] == '0' && buf[1] == '\0') off = 1;
+            free(buf);
+        }
+        return off ? 0 : 1;
+    }();
+    return enabled == 1;
+}
+
+bool low_va_is_tracked(DeviceState* dev, void* base_ptr) {
+    if (!dev || !base_ptr) return false;
+    std::lock_guard<std::mutex> lk(dev->low_va_mu);
+    return dev->low_va_chunks.find(reinterpret_cast<uintptr_t>(base_ptr)) != dev->low_va_chunks.end();
+}
+
+bool low_va_free_chunk(DeviceState* dev, void* base_ptr) {
+    if (!dev || !base_ptr) return false;
+    size_t freed_size = 0;
+    {
+        std::lock_guard<std::mutex> lk(dev->low_va_mu);
+        auto cit = dev->low_va_chunks.find(reinterpret_cast<uintptr_t>(base_ptr));
+        if (cit == dev->low_va_chunks.end()) return false;
+        const LowVaChunk ch = cit->second;
+        dev->low_va_chunks.erase(cit);
+        freed_size = ch.size;
+
+        auto sit = dev->low_va_slabs.find(ch.slab_key);
+        if (sit != dev->low_va_slabs.end()) {
+            LowVaSlab& slab = sit->second;
+            auto fit = slab.free_blocks.emplace(ch.offset, ch.size).first;
+            auto nit = std::next(fit);
+            if (nit != slab.free_blocks.end() && fit->first + fit->second == nit->first) {
+                fit->second += nit->second;
+                slab.free_blocks.erase(nit);
+            }
+            if (fit != slab.free_blocks.begin()) {
+                auto pit = std::prev(fit);
+                if (pit->first + pit->second == fit->first) {
+                    pit->second += fit->second;
+                    slab.free_blocks.erase(fit);
+                    fit = pit;
+                }
+            }
+            if (slab.free_blocks.size() == 1 && fit->first == 0 && fit->second == slab.size) {
+                const size_t slab_size = slab.size;
+                ze_physical_mem_handle_t phys = slab.phys;
+                void* slab_base = slab.base;
+                dev->low_va_slabs.erase(sit);
+                ze_result_t ur = zeVirtualMemUnmap(dev->ze_ctx, slab_base, slab_size);
+                ze_result_t pr = zePhysicalMemDestroy(dev->ze_ctx, phys);
+                ze_result_t vr = zeVirtualMemFree(dev->ze_ctx, slab_base, slab_size);
+                if (ur != ZE_RESULT_SUCCESS || pr != ZE_RESULT_SUCCESS || vr != ZE_RESULT_SUCCESS) {
+                    A770_WARN("low_va slab release errors: unmap=0x%x phys_destroy=0x%x va_free=0x%x",
+                              (unsigned)ur, (unsigned)pr, (unsigned)vr);
+                }
+            }
+        }
+    }
+    uint64_t cur = dev->tracked_device_bytes.load(std::memory_order_relaxed);
+    dev->tracked_device_bytes.fetch_sub(std::min<uint64_t>(cur, (uint64_t)freed_size), std::memory_order_relaxed);
+    dec_atomic_saturating(dev->live_device_usm_count);
+    g_usm_free_epoch.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void low_va_reset_device(DeviceState* dev) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> lk(dev->low_va_mu);
+    for (auto& kv : dev->low_va_slabs) {
+        LowVaSlab& slab = kv.second;
+        if (dev->ze_ctx && slab.base) {
+            zeVirtualMemUnmap(dev->ze_ctx, slab.base, slab.size);
+            if (slab.phys) zePhysicalMemDestroy(dev->ze_ctx, slab.phys);
+            zeVirtualMemFree(dev->ze_ctx, slab.base, slab.size);
+        }
+    }
+    dev->low_va_slabs.clear();
+    dev->low_va_chunks.clear();
+}
+
+bool low_va_device_alloc(DeviceState* dev, size_t bytes, void** out_ptr) {
+    if (!out_ptr) return false;
+    *out_ptr = nullptr;
+    if (!dev || !low_va_alloc_enabled()) return false;
+
+    const size_t page_sz = dev->vmm_page_size ? dev->vmm_page_size : kDefaultVmmPageSize;
+    const size_t align = 256;
+    size_t sub_sz = align_up(bytes == 0 ? 1 : bytes, align);
+    if (sub_sz < align) sub_sz = align;
+
+    void* result_ptr = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(dev->low_va_mu);
+        uintptr_t best_slab_key = 0;
+        size_t best_off = 0;
+        size_t best_len = SIZE_MAX;
+        for (const auto& skv : dev->low_va_slabs) {
+            const LowVaSlab& slab = skv.second;
+            for (const auto& fb : slab.free_blocks) {
+                if (fb.second >= sub_sz && fb.second < best_len) {
+                    best_len = fb.second;
+                    best_slab_key = skv.first;
+                    best_off = fb.first;
+                    if (fb.second == sub_sz) break;
+                }
+            }
+            if (best_len == sub_sz) break;
+        }
+
+        if (best_slab_key == 0) {
+            constexpr size_t kSmallSlab = 8ULL * 1024ULL * 1024ULL;
+            constexpr size_t kDedicatedMin = 4ULL * 1024ULL * 1024ULL;
+            size_t slab_sz = (bytes >= kDedicatedMin)
+                ? align_up(sub_sz, page_sz)
+                : std::max<size_t>(align_up(kSmallSlab, page_sz), align_up(sub_sz, page_sz));
+
+            void* slab_base = nullptr;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                void* hint = reinterpret_cast<void*>(static_cast<uintptr_t>(dev->low_va_hint_cursor));
+                dev->low_va_hint_cursor += 0x400000000ULL;
+                slab_base = nullptr;
+                ze_result_t rr = zeVirtualMemReserve(dev->ze_ctx, hint, slab_sz, &slab_base);
+                if (rr == ZE_RESULT_SUCCESS && slab_base != nullptr &&
+                    ((reinterpret_cast<uintptr_t>(slab_base) >> 63) == 0)) {
+                    break;
+                }
+                if (rr == ZE_RESULT_SUCCESS && slab_base != nullptr) {
+                    zeVirtualMemFree(dev->ze_ctx, slab_base, slab_sz);
+                    slab_base = nullptr;
+                }
+            }
+            if (!slab_base) return false;
+
+            ze_physical_mem_desc_t pdesc = {};
+            pdesc.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
+            pdesc.flags = ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE;
+            pdesc.size = slab_sz;
+            ze_physical_mem_handle_t hphys = nullptr;
+            ze_result_t prc = zePhysicalMemCreate(dev->ze_ctx, dev->ze_device, &pdesc, &hphys);
+            if (prc != ZE_RESULT_SUCCESS || !hphys) {
+                zeVirtualMemFree(dev->ze_ctx, slab_base, slab_sz);
+                return false;
+            }
+            ze_result_t mrc = zeVirtualMemMap(dev->ze_ctx, slab_base, slab_sz, hphys, 0,
+                                              ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+            if (mrc != ZE_RESULT_SUCCESS) {
+                zePhysicalMemDestroy(dev->ze_ctx, hphys);
+                zeVirtualMemFree(dev->ze_ctx, slab_base, slab_sz);
+                return false;
+            }
+            ze_result_t arc = zeVirtualMemSetAccessAttribute(dev->ze_ctx, slab_base, slab_sz,
+                                                             ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+            if (arc != ZE_RESULT_SUCCESS) {
+                A770_WARN("low_va zeVirtualMemSetAccessAttribute failed: 0x%x", (unsigned)arc);
+            }
+
+            LowVaSlab slab;
+            slab.base = slab_base;
+            slab.size = slab_sz;
+            slab.phys = hphys;
+            slab.device_index = dev->index;
+            slab.free_blocks[0] = slab_sz;
+            best_slab_key = reinterpret_cast<uintptr_t>(slab_base);
+            best_off = 0;
+            best_len = slab_sz;
+            dev->low_va_slabs.emplace(best_slab_key, std::move(slab));
+        }
+
+        auto& slab = dev->low_va_slabs.find(best_slab_key)->second;
+        auto fit = slab.free_blocks.find(best_off);
+        if (fit == slab.free_blocks.end()) return false;
+        const size_t full_len = fit->second;
+        slab.free_blocks.erase(fit);
+        if (full_len > sub_sz) {
+            slab.free_blocks.emplace(best_off + sub_sz, full_len - sub_sz);
+        }
+
+        LowVaChunk ch;
+        ch.slab_key = best_slab_key;
+        ch.offset = best_off;
+        ch.size = sub_sz;
+        result_ptr = reinterpret_cast<void*>(best_slab_key + best_off);
+        dev->low_va_chunks.emplace(reinterpret_cast<uintptr_t>(result_ptr), ch);
+    }
+
+    Runtime::instance().record_alloc(result_ptr, bytes == 0 ? 1 : bytes, sub_sz, A770_MEM_DEVICE,
+                                     dev->index, nullptr, false);
+    dev->tracked_device_bytes.fetch_add((uint64_t)sub_sz, std::memory_order_relaxed);
+    dev->live_device_usm_count.fetch_add(1, std::memory_order_relaxed);
+    *out_ptr = result_ptr;
+    return true;
+}
+
 A770_CORE_API int a770_malloc_device(int device_index, size_t bytes, void** out_ptr) {
     if (!out_ptr) return CUDA_ERROR_INVALID_VALUE;
     *out_ptr = nullptr;
@@ -2169,6 +2401,10 @@ A770_CORE_API int a770_malloc_device(int device_index, size_t bytes, void** out_
     if (rc != CUDA_SUCCESS) return rc;
     DeviceState* dev = rt.get_device(device_index);
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
+
+    if (low_va_device_alloc(dev, bytes, out_ptr)) {
+        return CUDA_SUCCESS;
+    }
 
     size_t alloc_bytes = bytes == 0 ? kDefaultMinAlign : align_up(bytes, kDefaultMinAlign);
     ze_device_mem_alloc_desc_t ddesc = {};
@@ -2322,6 +2558,12 @@ A770_CORE_API int a770_free(void* ptr) {
     DeviceState* dev = rt.get_device(rec.device_index);
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
 
+    if (rec.kind == A770_MEM_DEVICE && low_va_is_tracked(dev, rec.base_ptr)) {
+        if (dev->default_stream) dev->default_stream->sync_full();
+        low_va_free_chunk(dev, rec.base_ptr);
+        return CUDA_SUCCESS;
+    }
+
     ze_result_t res = zeMemFree(dev->ze_ctx, rec.base_ptr);
     if (rec.kind == A770_MEM_DEVICE) {
         uint64_t cur = dev->tracked_device_bytes.load(std::memory_order_relaxed);
@@ -2351,6 +2593,13 @@ A770_CORE_API int a770_free_async(void* ptr, a770_stream_t stream) {
 
     DeviceState* dev = rt.get_device(rec.device_index);
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
+
+    if (rec.kind == A770_MEM_DEVICE && low_va_is_tracked(dev, rec.base_ptr)) {
+        a770_stream_t s = resolve_stream(rt, stream, dev->index);
+        if (s) s->sync_full();
+        low_va_free_chunk(dev, rec.base_ptr);
+        return CUDA_SUCCESS;
+    }
 
     if (rec.kind == A770_MEM_DEVICE) {
         a770_mempool_s* pool = rec.pool ? rec.pool : dev->default_pool;
