@@ -67,6 +67,19 @@ Scores below are from **live runs on Intel Arc A770 on branch `dev/perf-commerci
 - **Normalization kernels (Aurex MIT, Copyright (c) 2026 Blackwood416)**: `rmsnorm` and `fused_add_rmsnorm` in FP16/BF16 (~9–12× vs torch fallback), plus `cuda_a770_esimd.dll` bridge for XLUDA's ring stream. Aurex is vendored with license at `third_party/aurex/` and `licenses/Aurex-MIT.txt`.
 - **Rebuild self-written kernels**: `python scripts/build_esimd_kernels.py` (AOT `icpx -fsycl-targets=spir64_gen -fsycl-device-only` → `sycl-post-link -split-esimd -lower-esimd` → `llvm-spirv` with `+SPV_INTEL_vector_compute` → `ocloc -device dg2`; rejects any kernel with register spill or unexpected arg count and updates `manifest.json` hashes). Use `--only <tag>` (e.g. `--only kv_append_f16`) to rebuild and re-hash just specific self-written kernels without touching other prebuilt `.zebin` files. `cuda_a770_layerb_l0.dll` itself is built by `scripts/build_layerb_launcher.bat` (invoked as step 14 of `scripts/build_all.bat`).
 
+### Opt-in `torch.library` Custom Ops & Audit/Release Tooling (Additive Modules)
+
+- **`torch.ops.xluda.*` custom ops (`python/cuda_a770/ops.py`, opt-in `import cuda_a770.ops`)**: registers `swiglu`, `rmsnorm`, `rope_packed`, and `kv_append_paged` for native XPU tensors and `torch.compile` graphs without requiring CUDA impersonation. Every op has a `register_fake` metadata implementation; `kv_append_paged` declares explicit `mutates_args` (`k_cache`, `v_cache` write aliases in schema) so `torch.compile` preserves in-place cache writes, and falls back to a PyTorch FP32/indexing reference when the ESIMD launcher declines. Tested on A770 XPU (13 PASS + 1 honest XPU Inductor probe skip; `torch.compile(backend="eager")` KV mutation survival passes). Importing `cuda_a770` alone does **not** register them, and eager shims keep calling `esimd_l0` directly.
+- **Opt-in governance helpers (not wired into default shims)**:
+  - `python/cuda_a770/_workarounds.py`: PEP-440-style version gate + conservative unknown-version policy, explicit `env_override`, single-flight probe execution and atomic disk `ProbeCache`. Foundation engine for P0.5 — `enable()` does not call it yet.
+  - `python/cuda_a770/_dynamo_helpers.py`: pure non-mutating device-index/device-alias helpers (`normalize_device_index`, `make_get_device_index_fn`, `build_non_mutating_device_alias`) that never import `torch` or patch `Tensor.is_cuda`.
+- **Audit, packaging & policy tools** (all pure-Python CLI tools with unit tests):
+  - `python -B scripts/audit_esimd_manifest.py [--list-unregistered] [--json out.json]` — audits `kernels_dg2/*.zebin` vs `manifest.json` (SHA-256, size, ELF) and `_KERNEL_SPECS` via AST (no torch import). Verified baseline: `35` `.zebin`, `35` manifest entries, `12` registered, `23` unregistered, `0` issues (`exit 0`).
+  - `python -B scripts/audit_semantic_tiers.py --src src --registry tiers.json [--check-missing] [--fail-on-unclassified]` — Never-Silent-Wrong Tier-1 unconditional-success-stub auditor (`exit 2` on failure).
+  - `python -B tools/ptx_gap_report.py <ptx_path> [--json out.json] [--fail-on-dangerous]` — PTX opcode census into `supported_basic` / `emulated_or_partial` / `review_needed` / `unsupported_dangerous` buckets.
+  - `python -B scripts/package_release.py build --repo-root <repo> --source-bin <bin> --out-dir <stage> --commit <sha> [--zip out.zip]` / `verify` / `verify-zip` — staged bundle + SHA-256 `release_manifest.json` + deterministic zip with zip-slip-safe verification.
+  - `tools/tune_policy.py` — offline tuning policy schema validation and measured-only config merging helpers (`tune_policy.json` parity-checked before landing).
+
 ---
 
 ## Honest Architectural Boundaries
@@ -155,6 +168,13 @@ Remove-Item Env:CUDA_A770_COMFY_DIR, Env:PYTHONDONTWRITEBYTECODE
 # Standalone unit & native suites (run in an environment with torch XPU available)
 python -m unittest tests.esimd_bridge.test_layerb_native_l0 -v     # 7/7 (3 pure unit + 4 on-device)
 python -m unittest tests.runtime_reliability.test_memory_and_events -v  # 3/3 low-VA VMM & cross-process event no-deadlock
+
+# New additive roadmap tooling unit tests (pure CPU, stdlib only)
+python -B -m unittest discover -s tests/runtime_reliability -p "test_workarounds_registry.py" -v
+python -B -m unittest discover -s tests/runtime_reliability -p "test_package_release.py" -v
+python -B -m unittest discover -s tests/runtime_reliability -p "test_audit_esimd_manifest.py" -v
+python -B -m unittest discover -s tests/runtime_reliability -p "test_audit_semantic_tiers.py" -v
+python -B -m unittest discover -s tests/esimd_bridge -p "test_dynamo_helpers.py" -v
 & ".\build\bin\Release\test_graph_replay.exe" --bin-dir ".\build\bin\Release"
 ```
 
