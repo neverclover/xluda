@@ -79,6 +79,7 @@ Scores below are from **live runs on Intel Arc A770 on branch `dev/perf-commerci
   - `python -B tools/ptx_gap_report.py <ptx_path> [--json out.json] [--fail-on-dangerous]` — PTX opcode census into `supported_basic` / `emulated_or_partial` / `review_needed` / `unsupported_dangerous` buckets.
   - `python -B scripts/package_release.py build --repo-root <repo> --source-bin <bin> --out-dir <stage> --commit <sha> [--zip out.zip]` / `verify` / `verify-zip` — staged bundle + SHA-256 `release_manifest.json` + deterministic zip with zip-slip-safe verification.
   - `tools/tune_policy.py` — offline tuning policy schema validation and measured-only config merging helpers (`tune_policy.json` parity-checked before landing).
+  - `scripts/worktree_diff_guard.py` — pre-merge branch diff auditor (allowed-file scope, sensitive filenames, token/PEM pattern rules with placeholder exemption, deleted-assert warning, trivial-assert/skip and force-push/process-kill red flags; `--patch-file` or read-only `git diff` mode).
 
 ---
 

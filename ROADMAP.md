@@ -18,6 +18,7 @@ Landed with full CPU/XPU unit tests (all verified locally without relaxing thres
 - `scripts/audit_semantic_tiers.py` (Principle 5 C++ Tier-1 empty-stub lexical auditor)
 - `tools/ptx_gap_report.py` (P1.1 static PTX opcode census)
 - `tools/tune_policy.py` (Track 2A offline policy merge/validation)
+- `scripts/worktree_diff_guard.py` (branch diff scope / secret-pattern / test-tamper pre-merge auditor, dogfooded below)
 
 Runtime C++ DLLs and default shim wiring are unchanged (`14d5315` binary baseline intact); items below explicitly note remaining integration work.
 
