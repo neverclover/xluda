@@ -29,6 +29,7 @@
 
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
+#include "../cufft/cu_shared_uvm_compat.h"
 
 namespace a770_cusolver {
 
@@ -1735,6 +1736,7 @@ int cusolverGetProperty(int type, int* value) {
 }
 
 int cusolverDnCreate(cusolverDnContext** handle) {
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUSOLVER_STATUS_INVALID_VALUE;
     a770_init();
     auto* ctx = new (std::nothrow) cusolverDnContext();
@@ -2303,5 +2305,104 @@ int cusolverDnXgesvd(cusolverDnContext* h, cusolverDnParams* params,
         default: return CUSOLVER_STATUS_NOT_SUPPORTED;
     }
 }
+
+int cusolverSpCreate(void* handle) {
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
+    if (!handle) return CUSOLVER_STATUS_INVALID_VALUE;
+    return cusolverDnCreate(reinterpret_cast<cusolverDnContext**>(handle));
+}
+
+int cusolverSpDestroy(void* handle) {
+    return cusolverDnDestroy(static_cast<cusolverDnContext*>(handle));
+}
+
+int cusolverSpSetStream(void* handle, void* streamId) {
+    return cusolverDnSetStream(static_cast<cusolverDnContext*>(handle), streamId);
+}
+
+int cusolverSpGetStream(void* handle, void* streamId) {
+    return cusolverDnGetStream(static_cast<cusolverDnContext*>(handle), static_cast<void**>(streamId));
+}
+
+int cusolverDnCCgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCCgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCCgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCCgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCKgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCKgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCKgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCKgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCYgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCYgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCYgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCYgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCgebrd(void*, int, int, void*, int, void*, void*, void*, void*, void*, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnCgebrd_bufferSize(void*, int, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDDgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDDgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDDgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDDgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDHgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDHgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDHgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDHgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDSgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDSgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDSgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDSgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDXgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDXgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDXgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDXgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDgebrd(void*, int, int, void*, int, void*, void*, void*, void*, void*, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnDgebrd_bufferSize(void*, int, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSHgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSHgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSHgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSHgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSSgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSSgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSSgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSSgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSXgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSXgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSXgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSXgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSgebrd(void*, int, int, void*, int, void*, void*, void*, void*, void*, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnSgebrd_bufferSize(void*, int, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnXgesvdjGetResidual(void*, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnXgesvdjGetSweeps(void*, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnXsyevjGetResidual(void*, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnXsyevjGetSweeps(void*, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZCgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZCgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZCgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZCgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZKgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZKgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZKgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZKgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZYgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZYgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZYgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZYgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZZgels(void*, int, int, int, void*, int, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZZgels_bufferSize(void*, int, int, int, void*, int, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZZgesv(void*, int, int, void*, int, void*, void*, int, void*, int, void*, size_t, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZZgesv_bufferSize(void*, int, int, void*, int, void*, void*, int, void*, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZgebrd(void*, int, int, void*, int, void*, void*, void*, void*, void*, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverDnZgebrd_bufferSize(void*, int, int, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpCcsreigvsi(void*, int, int, void*, void*, void*, void*, uint64_t, void*, int, float, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpCcsrlsvchol(void*, int, int, void*, void*, void*, void*, void*, float, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpCcsrlsvqr(void*, int, int, void*, void*, void*, void*, void*, float, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpDcsreigvsi(void*, int, int, void*, void*, void*, void*, double, void*, int, double, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpDcsrlsvchol(void*, int, int, void*, void*, void*, void*, void*, double, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpDcsrlsvqr(void*, int, int, void*, void*, void*, void*, void*, double, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpScsreigvsi(void*, int, int, void*, void*, void*, void*, float, void*, int, float, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpScsrlsvchol(void*, int, int, void*, void*, void*, void*, void*, float, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpScsrlsvqr(void*, int, int, void*, void*, void*, void*, void*, float, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpZcsreigvsi(void*, int, int, void*, void*, void*, void*, void*, void*, int, double, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpZcsrlsvchol(void*, int, int, void*, void*, void*, void*, void*, double, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
+int cusolverSpZcsrlsvqr(void*, int, int, void*, void*, void*, void*, void*, double, int, void*, void*) { return CUSOLVER_STATUS_NOT_SUPPORTED; }
 
 } // extern "C"

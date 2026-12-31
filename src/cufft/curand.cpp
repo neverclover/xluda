@@ -8,6 +8,7 @@
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
 #include "cuda_a770/cuda_types.h"
+#include "cu_shared_uvm_compat.h"
 
 #include <atomic>
 #include <cmath>
@@ -186,6 +187,7 @@ curandStatus_t curandGetProperty(libraryPropertyType type, int* value) {
 }
 
 curandStatus_t curandCreateGenerator(curandGenerator_t* generator, curandRngType_t rng_type) {
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!generator) return CURAND_STATUS_OUT_OF_RANGE;
     try {
         if (a770_init() != 0) return CURAND_STATUS_INITIALIZATION_FAILED;
@@ -199,6 +201,7 @@ curandStatus_t curandCreateGenerator(curandGenerator_t* generator, curandRngType
 }
 
 curandStatus_t curandCreateGeneratorHost(curandGenerator_t* generator, curandRngType_t rng_type) {
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!generator) return CURAND_STATUS_OUT_OF_RANGE;
     try {
         if (a770_init() != 0) return CURAND_STATUS_INITIALIZATION_FAILED;

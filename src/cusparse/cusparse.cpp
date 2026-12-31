@@ -22,6 +22,7 @@
 
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
+#include "../cufft/cu_shared_uvm_compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1274,6 +1275,18 @@ cusparseStatus_t impl_bsrsm2_solve(
     return CUSPARSE_STATUS_SUCCESS;
 }
 
+struct cusparseSpVecCompat {
+    int64_t size = 0;
+    int64_t nnz = 0;
+    void* indices = nullptr;
+    void* values = nullptr;
+    int idx_type = CUSPARSE_INDEX_32I;
+    int idx_base = CUSPARSE_INDEX_BASE_ZERO;
+    int value_type = CUDA_R_32F;
+};
+
+template <typename T> void put_val(void* dst, T v) { if (dst) *static_cast<T*>(dst) = v; }
+
 } // namespace
 
 // =========================================================================
@@ -1285,6 +1298,7 @@ extern "C" {
 // --- Context / Stream / Version / Error / PointerMode ---
 
 cusparseStatus_t cusparseCreate(cusparseHandle_t* handle) {
+    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUSPARSE_STATUS_INVALID_VALUE;
     if (a770_init() != 0) return CUSPARSE_STATUS_NOT_INITIALIZED;
     *handle = new (std::nothrow) cusparseContext();
@@ -2707,5 +2721,246 @@ DEFINE_BSRSM2(S, float)
 DEFINE_BSRSM2(D, double)
 DEFINE_BSRSM2(C, cuComplex)
 DEFINE_BSRSM2(Z, cuDoubleComplex)
+
+cusparseStatus_t cusparseCsrGet(void* d, void* rows, void* cols, void* nnz, void* rowOff, void* colInd, void* vals, void* rowType, void* colType, void* idxBase, void* valType) {
+    auto* s = static_cast<cusparseSpMatDescr_t>(d);
+    if (!s || !rows || !cols || !nnz || !rowOff || !colInd || !vals || !rowType || !colType || !idxBase || !valType)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int64_t>(rows, s->rows); put_val<int64_t>(cols, s->cols); put_val<int64_t>(nnz, s->nnz);
+    put_val<void*>(rowOff, s->ptr1); put_val<void*>(colInd, s->ptr2); put_val<void*>(vals, s->values);
+    put_val<int>(rowType, s->row_idx_type); put_val<int>(colType, s->col_idx_type);
+    put_val<int>(idxBase, s->index_base); put_val<int>(valType, s->value_type);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseCooGet(void* d, void* rows, void* cols, void* nnz, void* rowInd, void* colInd, void* vals, void* idxType, void* idxBase, void* valType) {
+    auto* s = static_cast<cusparseSpMatDescr_t>(d);
+    if (!s || !rows || !cols || !nnz || !rowInd || !colInd || !vals || !idxType || !idxBase || !valType)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int64_t>(rows, s->rows); put_val<int64_t>(cols, s->cols); put_val<int64_t>(nnz, s->nnz);
+    put_val<void*>(rowInd, s->ptr1); put_val<void*>(colInd, s->ptr2); put_val<void*>(vals, s->values);
+    put_val<int>(idxType, s->row_idx_type); put_val<int>(idxBase, s->index_base); put_val<int>(valType, s->value_type);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseDnVecGet(void* d, void* size, void* values, void* valueType) {
+    auto* s = static_cast<cusparseDnVecDescr_t>(d);
+    if (!s || !size || !values || !valueType) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int64_t>(size, s->size); put_val<void*>(values, s->values); put_val<int>(valueType, s->value_type);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseDnMatGet(void* d, void* rows, void* cols, void* ld, void* values, void* valueType, void* order) {
+    auto* s = static_cast<cusparseDnMatDescr_t>(d);
+    if (!s || !rows || !cols || !ld || !values || !valueType || !order) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int64_t>(rows, s->rows); put_val<int64_t>(cols, s->cols); put_val<int64_t>(ld, s->ld);
+    put_val<void*>(values, s->values); put_val<int>(valueType, s->value_type); put_val<int>(order, s->order);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseDnMatGetStridedBatch(void* d, int* batchCount, void* batchStride) {
+    auto* s = static_cast<cusparseDnMatDescr_t>(d);
+    if (!s || !batchCount || !batchStride) return CUSPARSE_STATUS_INVALID_VALUE;
+    *batchCount = s->batch_count; put_val<int64_t>(batchStride, s->batch_stride);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpMatGetIndexBase(void* d, void* idxBase) {
+    if (!d || !idxBase) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int>(idxBase, static_cast<cusparseSpMatDescr_t>(d)->index_base);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpMatGetStridedBatch(void* d, int* batchCount) {
+    if (!d || !batchCount) return CUSPARSE_STATUS_INVALID_VALUE;
+    *batchCount = static_cast<cusparseSpMatDescr_t>(d)->batch_count;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpMatGetValues(void* d, void* values) {
+    if (!d || !values) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<void*>(values, static_cast<cusparseSpMatDescr_t>(d)->values);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpMatSetValues(void* d, void* values) {
+    if (!d) return CUSPARSE_STATUS_INVALID_VALUE;
+    static_cast<cusparseSpMatDescr_t>(d)->values = values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseCreateSpVec(void* out_ptr, int64_t size, int64_t nnz, void* indices, void* values, int idxType, int idxBase, int valueType) {
+    if (!out_ptr || size < 0 || nnz < 0 || nnz > size) return CUSPARSE_STATUS_INVALID_VALUE;
+    auto* s = new (std::nothrow) cusparseSpVecCompat();
+    if (!s) return CUSPARSE_STATUS_ALLOC_FAILED;
+    s->size = size; s->nnz = nnz; s->indices = indices; s->values = values;
+    s->idx_type = idxType; s->idx_base = idxBase; s->value_type = valueType;
+    *static_cast<cusparseSpVecCompat**>(out_ptr) = s;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseDestroySpVec(void* d) {
+    if (!d) return CUSPARSE_STATUS_INVALID_VALUE;
+    delete static_cast<cusparseSpVecCompat*>(d);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpVecGet(void* d, void* size, void* nnz, void* indices, void* values, void* idxType, void* idxBase, void* valueType) {
+    auto* s = static_cast<cusparseSpVecCompat*>(d);
+    if (!s || !size || !nnz || !indices || !values || !idxType || !idxBase || !valueType)
+        return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int64_t>(size, s->size); put_val<int64_t>(nnz, s->nnz);
+    put_val<void*>(indices, s->indices); put_val<void*>(values, s->values);
+    put_val<int>(idxType, s->idx_type); put_val<int>(idxBase, s->idx_base);
+    put_val<int>(valueType, s->value_type);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpVecGetIndexBase(void* d, void* idxBase) {
+    if (!d || !idxBase) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<int>(idxBase, static_cast<cusparseSpVecCompat*>(d)->idx_base);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpVecGetValues(void* d, void* values) {
+    if (!d || !values) return CUSPARSE_STATUS_INVALID_VALUE;
+    put_val<void*>(values, static_cast<cusparseSpVecCompat*>(d)->values);
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseSpVecSetValues(void* d, void* values) {
+    if (!d) return CUSPARSE_STATUS_INVALID_VALUE;
+    static_cast<cusparseSpVecCompat*>(d)->values = values;
+    return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t cusparseCbsric02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsric02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsric02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsrilu02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsrilu02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsrilu02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCbsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsr2csr_compress(void*, int, int, void*, void*, void*, void*, int, void*, void*, void*, void*, uint64_t) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsric02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsric02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsric02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsrilu02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsrilu02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsrilu02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCcsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgpsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgpsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2StridedBatch(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2StridedBatch_bufferSizeExt(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2_nopivot(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsv2_nopivot_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCgtsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCnnz(void*, int, int, int, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCnnz_compress(void*, int, void*, void*, void*, void*, void*, uint64_t) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCreateBsric02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCreateBsrilu02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCreateCsric02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCreateCsrilu02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCsr2cscEx2(void*, int, int, int, void*, void*, void*, void*, void*, void*, int, int, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseCsr2cscEx2_bufferSize(void*, int, int, int, void*, void*, void*, void*, void*, void*, int, int, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsric02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsric02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsric02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsrilu02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsrilu02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsrilu02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDbsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsr2csr_compress(void*, int, int, void*, void*, void*, void*, int, void*, void*, void*, void*, double) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsric02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsric02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsric02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsrilu02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsrilu02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsrilu02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDcsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDestroyBsric02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDestroyBsrilu02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDestroyCsric02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDestroyCsrilu02Info(void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgpsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgpsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2StridedBatch(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2StridedBatch_bufferSizeExt(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2_nopivot(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsv2_nopivot_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDgtsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDnnz(void*, int, int, int, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseDnnz_compress(void*, int, void*, void*, void*, void*, void*, double) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseGather(void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsric02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsric02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsric02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsrilu02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsrilu02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsrilu02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSbsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsr2csr_compress(void*, int, int, void*, void*, void*, void*, int, void*, void*, void*, void*, float) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsric02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsric02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsric02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsrilu02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsrilu02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsrilu02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseScsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgpsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgpsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2StridedBatch(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2StridedBatch_bufferSizeExt(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2_nopivot(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsv2_nopivot_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSgtsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSnnz(void*, int, int, int, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSnnz_compress(void*, int, void*, void*, void*, void*, void*, float) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSpVV(void*, int, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseSpVV_bufferSize(void*, int, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXbsric02_zeroPivot(void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXbsrilu02_zeroPivot(void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXcoosortByColumn(void*, int, int, int, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXcscsort(void*, int, int, int, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXcscsort_bufferSizeExt(void*, int, int, int, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXcsric02_zeroPivot(void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseXcsrilu02_zeroPivot(void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsric02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsric02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsric02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsrilu02(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsrilu02_analysis(void*, int, int, int, void*, void*, void*, void*, int, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsrilu02_bufferSize(void*, int, int, int, void*, void*, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZbsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsr2csr_compress(void*, int, int, void*, void*, void*, void*, int, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsric02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsric02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsric02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsrilu02(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsrilu02_analysis(void*, int, int, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsrilu02_bufferSize(void*, int, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZcsrilu02_numericBoost(void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgpsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgpsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2StridedBatch(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2StridedBatch_bufferSizeExt(void*, int, void*, void*, void*, void*, int, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2_nopivot(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsv2_nopivot_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsvInterleavedBatch(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZgtsvInterleavedBatch_bufferSizeExt(void*, int, int, void*, void*, void*, void*, int, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZnnz(void*, int, int, int, void*, void*, int, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
+cusparseStatus_t cusparseZnnz_compress(void*, int, void*, void*, void*, void*, void*, void*) { return CUSPARSE_STATUS_NOT_SUPPORTED; }
 
 } // extern "C"

@@ -121,3 +121,35 @@ EXPORTS
     cublasCgeam
     cublasZgeam
     cublasHgeam
+    cublasCdgmm
+    cublasCgerc_v2
+    cublasCgeru_v2
+    cublasCgetriBatched
+    cublasCscal_v2
+    cublasCsyrk_v2
+    cublasDasum_v2
+    cublasDdgmm
+    cublasDger_v2
+    cublasDnrm2_v2
+    cublasDsbmv_v2
+    cublasDtpttr
+    cublasDtrttp
+    cublasDzasum_v2
+    cublasDznrm2_v2
+    cublasIcamin_v2
+    cublasIdamin_v2
+    cublasIsamin_v2
+    cublasIzamin_v2
+    cublasScasum_v2
+    cublasScnrm2_v2
+    cublasSdgmm
+    cublasSger_v2
+    cublasSsbmv_v2
+    cublasStpttr
+    cublasStrttp
+    cublasZdgmm
+    cublasZgerc_v2
+    cublasZgeru_v2
+    cublasZgetriBatched
+    cublasZscal_v2
+    cublasZsyrk_v2
