@@ -904,11 +904,19 @@ def check_python_ai_ecosystem(ctx: SuiteContext) -> CategoryResult:
         res = run_subprocess([str(ctx.venv_python), "-X", "utf8", str(sp)], env=env, cwd=ctx.pytorch_daily_dir, timeout=timeout_s * ctx.timeout_scale)
         comb = res["combined"]
         has_winerr_1114 = "WinError 1114" in comb
-        ok = res["rc"] == 0 and not res["timed_out"] and not has_winerr_1114
-        if fname == "test_local_int4_fast.py" and ("BLOCKED" in comb or "PARTIAL_BOUNDARY" in comb):
-            # Strict honesty: if it only caught WinError 1114 and exited 0, still fail
-            if has_winerr_1114:
-                ok = False
+        ok = (
+            res["rc"] == 0
+            and not res["timed_out"]
+            and not has_winerr_1114
+            and "[BOUNDARY]" not in comb
+            and "[FAIL]" not in comb
+            and "Traceback" not in comb
+        )
+        if fname == "test_local_int4_fast.py":
+            # Require all three Triton INT4 checks to have genuinely printed PASS (no silent early return 0).
+            for required_marker in ("[PASS] triton_quantize_rowwise:", "[PASS] triton_int8_linear:", "[PASS] triton_int8_linear_per_row:"):
+                if required_marker not in comb:
+                    ok = False
 
         # Capture Layer B overhead vs native XPU for performance_parity
         if fname == "test_unmodified_cuda_core.py":

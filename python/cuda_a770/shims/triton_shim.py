@@ -13,6 +13,7 @@ Two modes:
 from __future__ import annotations
 
 import glob
+import pathlib
 import importlib.util
 import os
 import shutil
@@ -195,6 +196,36 @@ def _configure_windows_triton_env(is_real_triton: bool) -> None:
                     if d.lower() not in {x.lower() for x in lib_items}:
                         lib_items.append(d)
                 _set_env("LIB", ";".join(lib_items))
+
+        # Level Zero SDK (ze_api.h + ze_loader.lib) is not inside the sycl8 wheel and lives in its own
+        # Program Files\LevelZeroSDK root (pure L0 headers/import-lib, independent of sycl9 vs sycl8 runtime).
+        # Without these, triton-xpu native extensions including sycl_functions.h fail cl C1083 / LNK1181.
+        l0_inc = ""
+        l0_lib = ""
+        env_l0 = os.environ.get("LEVEL_ZERO_SDK_ROOT")
+        cand_roots = []
+        if env_l0:
+            cand_roots.append(pathlib.Path(env_l0))
+        cand_roots.extend(sorted((pathlib.Path(p) for p in glob.glob(r"C:\Program Files\LevelZeroSDK\*")), reverse=True))
+        for rdir in cand_roots:
+            inc_p = rdir / "include"
+            lib_p = rdir / "lib"
+            if (inc_p / "level_zero" / "ze_api.h").is_file() and (lib_p / "ze_loader.lib").is_file():
+                l0_inc = str(inc_p)
+                l0_lib = str(lib_p)
+                break
+        if l0_inc:
+            cur_inc = os.environ.get("INCLUDE", "")
+            inc_items = [x for x in cur_inc.split(";") if x]
+            if l0_inc.lower() not in {x.lower() for x in inc_items}:
+                inc_items.append(l0_inc)
+            _set_env("INCLUDE", ";".join(inc_items))
+        if l0_lib:
+            cur_lib = os.environ.get("LIB", "")
+            lib_items = [x for x in cur_lib.split(";") if x]
+            if l0_lib.lower() not in {x.lower() for x in lib_items}:
+                lib_items.append(l0_lib)
+            _set_env("LIB", ";".join(lib_items))
 
         # Use an isolated cache dir when TRITON_CACHE_DIR is unset so any stale
         # WinError-1114 spirv_utils.pyd compiled with sycl9 headers is never reused.

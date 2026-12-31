@@ -832,10 +832,11 @@ NvcudaStream* resolve_stream_obj(CUstream hStream) {
     return nullptr;
 }
 
-a770_stream_t resolve_core_stream(CUstream hStream, bool strict = false) {
+a770_stream_t resolve_core_stream(CUstream hStream) {
+    /* 0/1/2 map to a real default NvcudaStream object via resolve_stream_obj; nullptr here means invalid/destroyed. */
     NvcudaStream* s = resolve_stream_obj(hStream);
-    if (!s) return strict ? nullptr : a770_get_default_stream(current_device());
-    return s->core_stream ? s->core_stream : a770_get_default_stream(s->device);
+    if (!s || !s->core_stream) return nullptr;
+    return s->core_stream;
 }
 
 NvcudaMemPool* get_or_create_default_pool(int dev) {
@@ -2123,16 +2124,99 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext* pctx, CUdevice dev) {
     return CUDA_SUCCESS;
 }
 
+namespace {
+
+void cleanup_nvcuda_wrappers_after_core_reset(int dev) {
+    /* Core a770_device_reset() has already destroyed non-default core streams and user core pools.
+     * Here we ONLY clean up nvcuda-layer wrapper objects and registries (never double-destroy core handles). */
+    std::vector<NvcudaStream*> dead_streams;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_stream_mtx);
+        for (auto it = g_streams.begin(); it != g_streams.end();) {
+            NvcudaStream* s = *it;
+            if (s && !s->is_default && s->device == dev) {
+                dead_streams.push_back(s);
+                it = g_streams.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto& kv : g_default_streams) {
+            if (kv.first == dev && kv.second) {
+                kv.second->capturing = false;
+                kv.second->capture_mode = 0;
+                kv.second->capture_id = 0;
+            }
+        }
+    }
+    for (auto* s : dead_streams) {
+        a770_unregister_stream_alias(s);
+        delete s;
+    }
+
+    std::vector<NvcudaMemPool*> dead_pools;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_pool_mtx);
+        for (auto it = g_pools.begin(); it != g_pools.end();) {
+            NvcudaMemPool* p = *it;
+            if (p && !p->is_default && p->device == dev) {
+                dead_pools.push_back(p);
+                it = g_pools.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto& kv : g_current_pools) {
+            for (auto* p : dead_pools) {
+                if (kv.second == p) {
+                    auto dit = g_default_pools.find(kv.first);
+                    kv.second = (dit != g_default_pools.end()) ? dit->second : nullptr;
+                    break;
+                }
+            }
+        }
+    }
+    for (auto* p : dead_pools) {
+        delete p;  /* wrapper-only delete; core pool was already freed by a770_device_reset */
+    }
+}
+
+} // namespace
+
 CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
     if (!is_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
-    std::shared_lock<std::shared_mutex> lk(g_ctx_mtx);
-    auto it = g_primary_ctx.find(dev);
-    if (it != g_primary_ctx.end()) {
-        std::lock_guard<std::mutex> clk(it->second->mtx);
-        if (it->second->ref_count > 0) it->second->ref_count--;
+    NvcudaCtx* ctx = nullptr;
+    bool need_reset_resources = false;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_ctx_mtx);
+        auto it = g_primary_ctx.find(dev);
+        if (it != g_primary_ctx.end()) {
+            ctx = it->second;
+            std::lock_guard<std::mutex> clk(ctx->mtx);
+            if (ctx->ref_count > 0) {
+                ctx->ref_count--;
+            }
+            if (ctx->ref_count == 0) {
+                need_reset_resources = true;
+            }
+        } else {
+            return CUDA_SUCCESS;
+        }
+    }
+
+    if (need_reset_resources && ctx) {
+        /* Primary context refcount reached 0: actually release context-owned resources so
+         * GetState(active=0) reflects reality and next Retain starts from a clean context. */
+        a770_device_reset(dev);
+        cleanup_nvcuda_wrappers_after_core_reset(dev);
+        std::lock_guard<std::mutex> clk(ctx->mtx);
+        if (ctx->ref_count == 0) {
+            ctx->flags = 0;
+        }
     }
     return CUDA_SUCCESS;
 }
+
 
 CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
     return cuDevicePrimaryCtxRelease_v2(dev);
@@ -2141,12 +2225,15 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
 CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     if (!is_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
     a770_device_reset(dev);
-    std::shared_lock<std::shared_mutex> lk(g_ctx_mtx);
-    auto it = g_primary_ctx.find(dev);
-    if (it != g_primary_ctx.end()) {
-        std::lock_guard<std::mutex> clk(it->second->mtx);
-        it->second->ref_count = 0;
-        it->second->flags = 0;
+    cleanup_nvcuda_wrappers_after_core_reset(dev);
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ctx_mtx);
+        auto it = g_primary_ctx.find(dev);
+        if (it != g_primary_ctx.end()) {
+            std::lock_guard<std::mutex> clk(it->second->mtx);
+            it->second->ref_count = 0;
+            it->second->flags = 0;
+        }
     }
     return CUDA_SUCCESS;
 }
@@ -2623,6 +2710,7 @@ CUresult cuPointerSetAttribute(const void* value, int attribute, CUdeviceptr ptr
 CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count, CUdevice dstDevice, CUstream hStream) {
     if (!devPtr || count == 0) return CUDA_SUCCESS;
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     return map_core_err(a770_mem_prefetch_async(reinterpret_cast<const void*>(devPtr), count, dstDevice, cs));
 }
 
@@ -2636,6 +2724,8 @@ CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count, int advice, CUdevice devi
 
 /* ---- Async Pool & VMM ---- */
 CUresult cuMemAllocAsync(CUdeviceptr* dptr, size_t bytesize, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (!dptr) return CUDA_ERROR_INVALID_VALUE;
     CUresult r = ensure_init();
     if (r != CUDA_SUCCESS) return r;
@@ -2644,15 +2734,17 @@ CUresult cuMemAllocAsync(CUdeviceptr* dptr, size_t bytesize, CUstream hStream) {
         return CUDA_SUCCESS;
     }
     void* ptr = nullptr;
-    int rc = a770_malloc_device_async(bytesize, resolve_core_stream(hStream), &ptr);
+    int rc = a770_malloc_device_async(bytesize, cs_checked, &ptr);
     if (rc != 0) return map_core_err(rc);
     *dptr = reinterpret_cast<CUdeviceptr>(ptr);
     return CUDA_SUCCESS;
 }
 
 CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (!dptr) return CUDA_SUCCESS;
-    return map_core_err(a770_free_async(reinterpret_cast<void*>(dptr), resolve_core_stream(hStream)));
+    return map_core_err(a770_free_async(reinterpret_cast<void*>(dptr), cs_checked));
 }
 
 CUresult cuMemAllocFromPoolAsync(CUdeviceptr* dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
@@ -2814,6 +2906,8 @@ CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount) {
 }
 
 CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -2831,7 +2925,7 @@ CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount, CUstr
         }
     }
     mark_global_written_if_tracked(reinterpret_cast<const void*>(dst), ByteCount);
-    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), ByteCount, cudaMemcpyDefault, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), ByteCount, cudaMemcpyDefault, cs_checked));
 }
 
 CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCount) {
@@ -2844,6 +2938,8 @@ CUresult cuMemcpyHtoD(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCou
 }
 
 CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -2861,7 +2957,7 @@ CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void* srcHost, size_t
         }
     }
     mark_global_written_if_tracked(reinterpret_cast<const void*>(dstDevice), ByteCount);
-    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dstDevice), srcHost, ByteCount, cudaMemcpyHostToDevice, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dstDevice), srcHost, ByteCount, cudaMemcpyHostToDevice, cs_checked));
 }
 CUresult cuMemcpyHtoDAsync(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCount, CUstream hStream) {
     return cuMemcpyHtoDAsync_v2(dstDevice, srcHost, ByteCount, hStream);
@@ -2876,6 +2972,8 @@ CUresult cuMemcpyDtoH(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
 }
 
 CUresult cuMemcpyDtoHAsync_v2(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -2892,7 +2990,7 @@ CUresult cuMemcpyDtoHAsync_v2(void* dstHost, CUdeviceptr srcDevice, size_t ByteC
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_memcpy_async(dstHost, reinterpret_cast<const void*>(srcDevice), ByteCount, cudaMemcpyDeviceToHost, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(dstHost, reinterpret_cast<const void*>(srcDevice), ByteCount, cudaMemcpyDeviceToHost, cs_checked));
 }
 CUresult cuMemcpyDtoHAsync(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     return cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, hStream);
@@ -2908,6 +3006,8 @@ CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteC
 }
 
 CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -2925,13 +3025,15 @@ CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size
         }
     }
     mark_global_written_if_tracked(reinterpret_cast<const void*>(dstDevice), ByteCount);
-    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dstDevice), reinterpret_cast<const void*>(srcDevice), ByteCount, cudaMemcpyDeviceToDevice, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(reinterpret_cast<void*>(dstDevice), reinterpret_cast<const void*>(srcDevice), ByteCount, cudaMemcpyDeviceToDevice, cs_checked));
 }
 CUresult cuMemcpyDtoDAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
     return cuMemcpyDtoDAsync_v2(dstDevice, srcDevice, ByteCount, hStream);
 }
 
 CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
     if (pCopy->WidthInBytes == 0 || pCopy->Height == 0) return CUDA_SUCCESS;
 
@@ -2967,7 +3069,7 @@ CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
     const void* src = src_base + pCopy->srcY * spitch + pCopy->srcXInBytes;
     void* dst = dst_base + pCopy->dstY * dpitch + pCopy->dstXInBytes;
     int kind = mem_kind_from_cu(pCopy->srcMemoryType, pCopy->dstMemoryType);
-    return map_core_err(a770_memcpy_2d_async(dst, dpitch, src, spitch, pCopy->WidthInBytes, pCopy->Height, kind, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_2d_async(dst, dpitch, src, spitch, pCopy->WidthInBytes, pCopy->Height, kind, cs_checked));
 }
 CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
     return cuMemcpy2DAsync_v2(pCopy, hStream);
@@ -3030,6 +3132,7 @@ CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D* pCopy, CUstream hStream) {
     size_t d_slice = dpitch * dheight;
     int kind = mem_kind_from_cu(pCopy->srcMemoryType, pCopy->dstMemoryType);
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     for (size_t z = 0; z < pCopy->Depth; ++z) {
         const void* src = src_base + (pCopy->srcZ + z) * s_slice + pCopy->srcY * spitch + pCopy->srcXInBytes;
         void* dst = dst_base + (pCopy->dstZ + z) * d_slice + pCopy->dstY * dpitch + pCopy->dstXInBytes;
@@ -3053,6 +3156,8 @@ CUresult cuMemcpy3D(const CUDA_MEMCPY3D* pCopy) {
 }
 
 CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (N == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -3069,7 +3174,7 @@ CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUst
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_memset_async(reinterpret_cast<void*>(dstDevice), uc, N, resolve_core_stream(hStream)));
+    return map_core_err(a770_memset_async(reinterpret_cast<void*>(dstDevice), uc, N, cs_checked));
 }
 
 CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
@@ -3083,6 +3188,8 @@ CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
 }
 
 CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (N == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -3099,7 +3206,7 @@ CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N, CU
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_memset_d16_async(reinterpret_cast<void*>(dstDevice), us, N, resolve_core_stream(hStream)));
+    return map_core_err(a770_memset_d16_async(reinterpret_cast<void*>(dstDevice), us, N, cs_checked));
 }
 
 CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
@@ -3113,6 +3220,8 @@ CUresult cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
 }
 
 CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (N == 0) return CUDA_SUCCESS;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -3129,7 +3238,7 @@ CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUst
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_memset_d32_async(reinterpret_cast<void*>(dstDevice), ui, N, resolve_core_stream(hStream)));
+    return map_core_err(a770_memset_d32_async(reinterpret_cast<void*>(dstDevice), ui, N, cs_checked));
 }
 
 CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
@@ -3144,6 +3253,7 @@ CUresult cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
 
 CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width, size_t Height, CUstream hStream) {
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     for (size_t y = 0; y < Height; ++y) {
         int rc = a770_memset_async(reinterpret_cast<uint8_t*>(dstDevice) + y * dstPitch, uc, Width, cs);
         if (rc != 0) return map_core_err(rc);
@@ -3161,6 +3271,7 @@ CUresult cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, 
 }
 CUresult cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned short us, size_t Width, size_t Height, CUstream hStream) {
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     for (size_t y = 0; y < Height; ++y) {
         int rc = a770_memset_d16_async(reinterpret_cast<uint8_t*>(dstDevice) + y * dstPitch, us, Width, cs);
         if (rc != 0) return map_core_err(rc);
@@ -3175,6 +3286,7 @@ CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch, unsigned short
 }
 CUresult cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned int ui, size_t Width, size_t Height, CUstream hStream) {
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     for (size_t y = 0; y < Height; ++y) {
         int rc = a770_memset_d32_async(reinterpret_cast<uint8_t*>(dstDevice) + y * dstPitch, ui, Width, cs);
         if (rc != 0) return map_core_err(rc);
@@ -4029,6 +4141,7 @@ CUresult cuLaunchKernel(
     }
 
     a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     sync_submodule_globals_if_needed(fn, cs);
     A770_TRACE("cuLaunchKernel('%s', grid=(%u,%u,%u), block=(%u,%u,%u), smem=%u, args=%zu, dyn=%d)",
                fn->name.c_str(), gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
@@ -4162,17 +4275,25 @@ CUresult cuStreamDestroy(CUstream hStream) {
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
-    return map_core_err(a770_stream_synchronize(resolve_core_stream(hStream)));
+    a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    return map_core_err(a770_stream_synchronize(cs));
 }
 
 CUresult cuStreamQuery(CUstream hStream) {
-    int rc = a770_stream_query(resolve_core_stream(hStream));
+    a770_stream_t cs = resolve_core_stream(hStream);
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    int rc = a770_stream_query(cs);
     if (rc == 0) return CUDA_SUCCESS;
     if (rc == 1) return CUDA_ERROR_NOT_READY;
     return CUDA_ERROR_UNKNOWN;
 }
 
 CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     (void)Flags;
     if (!is_live_event(hEvent)) return CUDA_ERROR_INVALID_HANDLE;
     auto* ev = static_cast<NvcudaEvent*>(hEvent);
@@ -4188,40 +4309,48 @@ CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_stream_wait_event(resolve_core_stream(hStream), ev->core_event));
+    return map_core_err(a770_stream_wait_event(cs_checked, ev->core_event));
 }
 
 CUresult cuStreamGetFlags(CUstream hStream, unsigned int* flags) {
     if (!flags) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
-    *flags = s ? s->flags : 0;
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+    *flags = s->flags;
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamGetPriority(CUstream hStream, int* priority) {
     if (!priority) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
-    *priority = s ? s->priority : 0;
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+    *priority = s->priority;
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamGetCtx(CUstream hStream, CUcontext* pctx) {
     if (!pctx) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
-    int dev = s ? s->device : current_device();
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+    int dev = s->device;
     *pctx = !tl_ctx_stack.empty() ? tl_ctx_stack.back() : get_or_create_primary_ctx(dev);
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callback, void* userData, unsigned int flags) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     (void)flags;
     if (!callback) return CUDA_ERROR_INVALID_VALUE;
-    a770_stream_synchronize(resolve_core_stream(hStream));
+    CUresult sync_rc = map_core_err(a770_stream_synchronize(cs_checked));
+    if (sync_rc != CUDA_SUCCESS) return sync_rc;
     callback(hStream, CUDA_SUCCESS, userData);
     return CUDA_SUCCESS;
 }
 
 CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn, void* userData) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (!fn) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
     if (s) {
@@ -4236,7 +4365,8 @@ CUresult cuLaunchHostFunc(CUstream hStream, CUhostFn fn, void* userData) {
             return CUDA_SUCCESS;
         }
     }
-    a770_stream_synchronize(resolve_core_stream(hStream));
+    CUresult sync_rc = map_core_err(a770_stream_synchronize(cs_checked));
+    if (sync_rc != CUDA_SUCCESS) return sync_rc;
     fn(userData);
     return CUDA_SUCCESS;
 }
@@ -4285,7 +4415,7 @@ CUresult cuStreamEndCapture(CUstream hStream, CUgraph* phGraph) {
 CUresult cuStreamIsCapturing(CUstream hStream, int* captureStatus) {
     if (!captureStatus) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
-    if (!s) { *captureStatus = CU_STREAM_CAPTURE_STATUS_NONE; return CUDA_SUCCESS; }
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
     std::lock_guard<std::mutex> lk(s->mtx);
     *captureStatus = s->capturing ? CU_STREAM_CAPTURE_STATUS_ACTIVE : CU_STREAM_CAPTURE_STATUS_NONE;
     return CUDA_SUCCESS;
@@ -4303,7 +4433,8 @@ CUresult cuThreadExchangeStreamCaptureMode(int* mode) {
 CUresult cuStreamGetDevice(CUstream hStream, CUdevice* device) {
     if (!device) return CUDA_ERROR_INVALID_VALUE;
     NvcudaStream* s = resolve_stream_obj(hStream);
-    *device = s ? s->device : current_device();
+    if (!s) return CUDA_ERROR_INVALID_HANDLE;
+    *device = s->device;
     return CUDA_SUCCESS;
 }
 
@@ -4436,6 +4567,7 @@ CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     std::lock_guard<std::mutex> lk(ge->mtx);
     a770_stream_t cs = resolve_core_stream(hStream);
     if (!cs) return CUDA_ERROR_INVALID_HANDLE;
+    if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     if (ge->gpu_exec) {
         int rc = a770_graph_exec_launch(ge->gpu_exec, cs);
         if (rc == CUDA_SUCCESS) return CUDA_SUCCESS;
@@ -4552,6 +4684,8 @@ CUresult cuEventDestroy(CUevent hEvent) {
 }
 
 CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     (void)flags;
     if (!is_live_event(hEvent)) return CUDA_ERROR_INVALID_HANDLE;
     auto* ev = static_cast<NvcudaEvent*>(hEvent);
@@ -4567,7 +4701,7 @@ CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int f
             return CUDA_SUCCESS;
         }
     }
-    return map_core_err(a770_event_record(ev->core_event, resolve_core_stream(hStream)));
+    return map_core_err(a770_event_record(ev->core_event, cs_checked));
 }
 
 CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
@@ -4825,12 +4959,14 @@ __declspec(dllexport) CUresult cuMipmappedArrayDestroy(CUmipmappedArray hMipmapp
 }
 
 __declspec(dllexport) CUresult cuMemcpyHtoAAsync_v2(CUarray dstArray, size_t dstOffset, const void* srcHost, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     if (!srcHost) return CUDA_ERROR_INVALID_VALUE;
     NvcudaArray* arr = lookup_live_array(dstArray);
     if (!arr || !arr->dev_ptr) return CUDA_ERROR_INVALID_HANDLE;
     if (dstOffset + ByteCount > arr->total_bytes) return CUDA_ERROR_INVALID_VALUE;
-    return map_core_err(a770_memcpy_async(static_cast<uint8_t*>(arr->dev_ptr) + dstOffset, srcHost, ByteCount, cudaMemcpyHostToDevice, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(static_cast<uint8_t*>(arr->dev_ptr) + dstOffset, srcHost, ByteCount, cudaMemcpyHostToDevice, cs_checked));
 }
 __declspec(dllexport) CUresult cuMemcpyHtoAAsync(CUarray dstArray, unsigned int dstOffset, const void* srcHost, unsigned int ByteCount, CUstream hStream) {
     return cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost, ByteCount, hStream);
@@ -4849,12 +4985,14 @@ __declspec(dllexport) CUresult cuMemcpyHtoA(CUarray dstArray, unsigned int dstOf
 }
 
 __declspec(dllexport) CUresult cuMemcpyAtoHAsync_v2(void* dstHost, CUarray srcArray, size_t srcOffset, size_t ByteCount, CUstream hStream) {
+    a770_stream_t cs_checked = resolve_core_stream(hStream);
+    if (!cs_checked) return CUDA_ERROR_INVALID_HANDLE;
     if (ByteCount == 0) return CUDA_SUCCESS;
     if (!dstHost) return CUDA_ERROR_INVALID_VALUE;
     NvcudaArray* arr = lookup_live_array(srcArray);
     if (!arr || !arr->dev_ptr) return CUDA_ERROR_INVALID_HANDLE;
     if (srcOffset + ByteCount > arr->total_bytes) return CUDA_ERROR_INVALID_VALUE;
-    return map_core_err(a770_memcpy_async(dstHost, static_cast<const uint8_t*>(arr->dev_ptr) + srcOffset, ByteCount, cudaMemcpyDeviceToHost, resolve_core_stream(hStream)));
+    return map_core_err(a770_memcpy_async(dstHost, static_cast<const uint8_t*>(arr->dev_ptr) + srcOffset, ByteCount, cudaMemcpyDeviceToHost, cs_checked));
 }
 __declspec(dllexport) CUresult cuMemcpyAtoHAsync(void* dstHost, CUarray srcArray, unsigned int srcOffset, unsigned int ByteCount, CUstream hStream) {
     return cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset, ByteCount, hStream);

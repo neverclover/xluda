@@ -58,10 +58,10 @@ def main() -> int:
     try:
         spec.loader.exec_module(mod)
     except Exception as exc:
-        print(f"[BOUNDARY] Module import failed on this backend: {type(exc).__name__}: {exc}")
-        return 0
+        print(f"[FAIL] Module import failed on this backend: {type(exc).__name__}: {exc}")
+        return 1
 
-    # 1. Test triton_quantize_rowwise
+    failures = 0
     torch.manual_seed(42)
     M, K, N = 128, 256, 256
     x = torch.randn(M, K, device="cuda", dtype=torch.float16)
@@ -72,37 +72,45 @@ def main() -> int:
         ref_q = torch.clamp(torch.round(x.float() / ref_scale), -128, 127).to(torch.int8)
         diff_q = (q_x.int() - ref_q.int()).abs().max().item()
         mean_err = (recon - x.float()).abs().mean().item()
+        assert diff_q <= 1 and mean_err < 1e-2, f"quantize mismatch diff_q={diff_q} mean_err={mean_err}"
         print(f"  [PASS] triton_quantize_rowwise: max_int_diff={diff_q} mean_recon_err={mean_err:.4e}")
     except Exception as exc:
-        print(f"  [BOUNDARY] triton_quantize_rowwise failed: {type(exc).__name__}: {exc}")
-        return 0
+        print(f"  [FAIL] triton_quantize_rowwise failed: {type(exc).__name__}: {exc}")
+        return 1
 
-    # 2. Test triton_int8_linear (if present)
-    if hasattr(mod, "triton_int8_linear"):
-        try:
-            w_f = torch.randn(N, K, device="cuda", dtype=torch.float16)
-            w_q, w_s = mod.triton_quantize_rowwise(w_f)
-            bias = torch.randn(N, device="cuda", dtype=torch.float16)
-            out = mod.triton_int8_linear(x, w_q, w_s, bias=bias, compute_dtype=torch.float16)
-            ref = (q_x.float() * s_x) @ (w_q.float() * w_s).t() + bias.float()
-            rel = ((out.float() - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
-            print(f"  [PASS] triton_int8_linear: mean_rel_err={rel:.4e}")
-        except Exception as exc:
-            print(f"  [BOUNDARY] triton_int8_linear failed: {type(exc).__name__}: {exc}")
+    if not hasattr(mod, "triton_int8_linear") or not hasattr(mod, "triton_int8_linear_per_row"):
+        print("[FAIL] Expected triton_int8_linear and triton_int8_linear_per_row in module")
+        return 1
 
-    # 3. Test triton_int8_linear_per_row (if present)
-    if hasattr(mod, "triton_int8_linear_per_row"):
-        try:
-            w_f = torch.randn(N, K, device="cuda", dtype=torch.float16)
-            w_q, w_s = mod.triton_quantize_rowwise(w_f)
-            out = mod.triton_int8_linear_per_row(x, w_q, w_s.squeeze(-1), bias=None, compute_dtype=torch.float16)
-            ref = (q_x.float() * s_x) @ (w_q.float() * w_s).t()
-            rel = ((out.float() - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
-            print(f"  [PASS] triton_int8_linear_per_row: mean_rel_err={rel:.4e}")
-        except Exception as exc:
-            print(f"  [BOUNDARY] triton_int8_linear_per_row failed: {type(exc).__name__}: {exc}")
+    # 2. triton_int8_linear uses a single scalar weight scale per call in its kernel (scale_b = tl.load(b_scale_ptr)).
+    try:
+        w_f = torch.randn(N, K, device="cuda", dtype=torch.float16)
+        bias = torch.randn(N, device="cuda", dtype=torch.float16)
+        ws_scalar = (w_f.float().abs().amax() / 127.0).clamp(min=1e-30)
+        wq_scalar = torch.clamp(torch.round(w_f.float() / ws_scalar), -128, 127).to(torch.int8)
+        out = mod.triton_int8_linear(x, wq_scalar, ws_scalar.reshape(1), bias=bias, compute_dtype=torch.float16)
+        ref = (q_x.float() * s_x) @ (wq_scalar.float() * ws_scalar).t() + bias.float()
+        rel = ((out.float() - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
+        assert rel < 1e-2, f"scalar linear rel err too high: {rel}"
+        print(f"  [PASS] triton_int8_linear: mean_rel_err={rel:.4e}")
+    except Exception as exc:
+        print(f"  [FAIL] triton_int8_linear failed: {type(exc).__name__}: {exc}")
+        failures += 1
 
-    return 0
+    # 3. Per-row weight scales must use the per-row linear entry point.
+    try:
+        w_f = torch.randn(N, K, device="cuda", dtype=torch.float16)
+        w_q, w_s = mod.triton_quantize_rowwise(w_f)
+        out = mod.triton_int8_linear_per_row(x, w_q, w_s.squeeze(-1), bias=None, compute_dtype=torch.float16)
+        ref = (q_x.float() * s_x) @ (w_q.float() * w_s).t()
+        rel = ((out.float() - ref).abs().mean() / (ref.abs().mean() + 1e-6)).item()
+        assert rel < 1e-2, f"per-row linear rel err too high: {rel}"
+        print(f"  [PASS] triton_int8_linear_per_row: mean_rel_err={rel:.4e}")
+    except Exception as exc:
+        print(f"  [FAIL] triton_int8_linear_per_row failed: {type(exc).__name__}: {exc}")
+        failures += 1
+
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

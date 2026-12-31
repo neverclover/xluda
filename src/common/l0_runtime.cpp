@@ -1,3 +1,6 @@
+#include <windows.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #ifndef A770_CORE_EXPORTS
 #define A770_CORE_EXPORTS
 #endif
@@ -638,6 +641,10 @@ struct DeviceState {
     a770_device_info_t info = {};
     SysmanState sysman;
     EventManager events;
+
+    std::mutex mem_mod_mu;
+    bool mem_mod_init = false;
+    std::vector<zes_mem_handle_t> mem_mod_handles;
 
     std::mutex sycl_mu;
     std::unique_ptr<sycl::device> sycl_dev;
@@ -1715,6 +1722,130 @@ inline int infer_device_for_copy(Runtime& rt, const void* dst, const void* src, 
  * Exported ABI Implementation
  * ========================================================================= */
 
+namespace {
+
+bool query_direct_mem_modules_used(DeviceState* dev, uint64_t& out_used) {
+    std::lock_guard<std::mutex> lk(dev->mem_mod_mu);
+    if (!dev->mem_mod_init) {
+        dev->mem_mod_init = true;
+        uint32_t cnt = 0;
+        if (zesDeviceEnumMemoryModules(dev->ze_device, &cnt, nullptr) == ZE_RESULT_SUCCESS && cnt > 0) {
+            std::vector<zes_mem_handle_t> hs(cnt, nullptr);
+            if (zesDeviceEnumMemoryModules(dev->ze_device, &cnt, hs.data()) == ZE_RESULT_SUCCESS) {
+                hs.resize(cnt);
+                dev->mem_mod_handles = std::move(hs);
+            }
+        }
+    }
+    if (dev->mem_mod_handles.empty()) return false;
+
+    uint64_t s_free = 0;
+    uint64_t s_cap = 0;
+    bool any_ok = false;
+    for (auto mh : dev->mem_mod_handles) {
+        if (!mh) continue;
+        zes_mem_state_t ms = {};
+        ms.stype = ZES_STRUCTURE_TYPE_MEM_STATE;
+        if (zesMemoryGetState(mh, &ms) != ZE_RESULT_SUCCESS) continue;
+        zes_mem_properties_t mp = {};
+        mp.stype = ZES_STRUCTURE_TYPE_MEM_PROPERTIES;
+        uint64_t cap = ms.size;
+        if (zesMemoryGetProperties(mh, &mp) == ZE_RESULT_SUCCESS && mp.physicalSize > 0) {
+            cap = mp.physicalSize;
+        }
+        if (cap > 0 && ms.free <= cap) {
+            s_free += ms.free;
+            s_cap += cap;
+            any_ok = true;
+        }
+    }
+    if (!any_ok || s_cap == 0 || s_free > s_cap) return false;
+    out_used = s_cap - s_free;
+    return true;
+}
+
+struct PdhDynApi {
+    HMODULE dll = nullptr;
+    using FnOpen = PDH_STATUS (WINAPI *)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
+    using FnAddEn = PDH_STATUS (WINAPI *)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
+    using FnCollect = PDH_STATUS (WINAPI *)(PDH_HQUERY);
+    using FnGetArr = PDH_STATUS (WINAPI *)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
+    using FnClose = PDH_STATUS (WINAPI *)(PDH_HQUERY);
+    FnOpen open_q = nullptr;
+    FnAddEn add_en = nullptr;
+    FnCollect collect = nullptr;
+    FnGetArr get_arr = nullptr;
+    FnClose close_q = nullptr;
+
+    PDH_HQUERY query = nullptr;
+    PDH_HCOUNTER counter = nullptr;
+    bool tried = false;
+    bool ready = false;
+    std::mutex mu;
+};
+
+PdhDynApi& pdh_api_inst() {
+    static PdhDynApi inst;
+    return inst;
+}
+
+bool query_pdh_gpu_dedicated_used(uint64_t& out_used) {
+    auto& a = pdh_api_inst();
+    std::lock_guard<std::mutex> lk(a.mu);
+    if (!a.tried) {
+        a.tried = true;
+        a.dll = LoadLibraryW(L"pdh.dll");
+        if (a.dll) {
+            a.open_q = reinterpret_cast<PdhDynApi::FnOpen>(GetProcAddress(a.dll, "PdhOpenQueryW"));
+            a.add_en = reinterpret_cast<PdhDynApi::FnAddEn>(GetProcAddress(a.dll, "PdhAddEnglishCounterW"));
+            a.collect = reinterpret_cast<PdhDynApi::FnCollect>(GetProcAddress(a.dll, "PdhCollectQueryData"));
+            a.get_arr = reinterpret_cast<PdhDynApi::FnGetArr>(GetProcAddress(a.dll, "PdhGetFormattedCounterArrayW"));
+            a.close_q = reinterpret_cast<PdhDynApi::FnClose>(GetProcAddress(a.dll, "PdhCloseQuery"));
+            if (a.open_q && a.add_en && a.collect && a.get_arr && a.close_q) {
+                if (a.open_q(nullptr, 0, &a.query) == ERROR_SUCCESS && a.query &&
+                    a.add_en(a.query, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0, &a.counter) == ERROR_SUCCESS && a.counter) {
+                    a.collect(a.query);
+                    Sleep(15);
+                    a.collect(a.query);
+                    a.ready = true;
+                } else if (a.query && a.close_q) {
+                    a.close_q(a.query);
+                    a.query = nullptr;
+                }
+            }
+        }
+    }
+    if (!a.ready) return false;
+    a.collect(a.query);
+
+    DWORD buf_bytes = 0;
+    DWORD item_count = 0;
+    PDH_STATUS st = a.get_arr(a.counter, PDH_FMT_DOUBLE, &buf_bytes, &item_count, nullptr);
+    if (st != PDH_MORE_DATA || buf_bytes == 0 || item_count == 0 || buf_bytes > (16u * 1024u * 1024u)) return false;
+    std::vector<unsigned char> buf(buf_bytes);
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
+    st = a.get_arr(a.counter, PDH_FMT_DOUBLE, &buf_bytes, &item_count, items);
+    if (st != ERROR_SUCCESS) return false;
+
+    double total_used = 0.0;
+    uint32_t valid_cnt = 0;
+    for (DWORD i = 0; i < item_count; ++i) {
+        LONG cs = static_cast<LONG>(items[i].FmtValue.CStatus);
+        if (cs == PDH_CSTATUS_VALID_DATA || cs == PDH_CSTATUS_NEW_DATA) {
+            double v = items[i].FmtValue.doubleValue;
+            if (v > 0.0) {
+                total_used += v;
+                ++valid_cnt;
+            }
+        }
+    }
+    if (valid_cnt == 0) return false;
+    out_used = static_cast<uint64_t>(total_used);
+    return true;
+}
+
+} // namespace
+
 extern "C" {
 
 /* Lifecycle & device discovery */
@@ -1747,34 +1878,28 @@ A770_CORE_API int a770_get_mem_info(int device_index, size_t* out_free, size_t* 
     if (!dev) return CUDA_ERROR_INVALID_DEVICE;
 
     uint64_t total = dev->info.total_mem_bytes;
-    uint64_t free_bytes = 0;
-    bool got_sysman = false;
+    uint64_t used = 0;
+    bool got_real = false;
 
-    if (dev->sysman.available && !dev->sysman.mems.empty()) {
-        uint64_t s_free = 0;
-        uint64_t s_size = 0;
-        bool any_ok = false;
-        for (auto mh : dev->sysman.mems) {
-            zes_mem_state_t ms = {};
-            ms.stype = ZES_STRUCTURE_TYPE_MEM_STATE;
-            if (zesMemoryGetState(mh, &ms) == ZE_RESULT_SUCCESS && ms.size > 0) {
-                s_free += ms.free;
-                s_size += ms.size;
-                any_ok = true;
-            }
-        }
-        if (any_ok && s_size > 0) {
-            if (total == 0) total = s_size;
-            free_bytes = std::min<uint64_t>(s_free, total);
-            got_sysman = true;
+    uint64_t sys_used = 0;
+    if (query_direct_mem_modules_used(dev, sys_used)) {
+        used = sys_used;
+        got_real = true;
+    }
+
+    if (!got_real) {
+        uint64_t pdh_used = 0;
+        if (query_pdh_gpu_dedicated_used(pdh_used)) {
+            used = std::max(pdh_used, dev->tracked_device_bytes.load(std::memory_order_relaxed));
+            got_real = true;
         }
     }
 
-    if (!got_sysman) {
-        uint64_t used = dev->tracked_device_bytes.load(std::memory_order_relaxed);
-        free_bytes = used < total ? (total - used) : 0;
+    if (!got_real) {
+        used = dev->tracked_device_bytes.load(std::memory_order_relaxed);
     }
 
+    uint64_t free_bytes = used < total ? (total - used) : 0;
     if (out_free) *out_free = static_cast<size_t>(free_bytes);
     if (out_total) *out_total = static_cast<size_t>(total);
     return CUDA_SUCCESS;
