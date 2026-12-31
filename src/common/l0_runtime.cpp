@@ -2543,6 +2543,11 @@ A770_CORE_API int a770_free(void* ptr) {
         if (info.kind != A770_MEM_UNKNOWN && info.base_ptr == ptr) {
             DeviceState* dev = rt.get_device(info.device_index);
             if (dev) {
+                if (low_va_is_tracked(dev, ptr)) {
+                    if (dev->default_stream) dev->default_stream->sync_full();
+                    low_va_free_chunk(dev, ptr);
+                    return CUDA_SUCCESS;
+                }
                 ze_result_t res = zeMemFree(dev->ze_ctx, ptr);
                 g_usm_free_epoch.fetch_add(1, std::memory_order_release);
                 return ze_to_status(res);
