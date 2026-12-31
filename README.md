@@ -163,7 +163,7 @@ python -m unittest tests.runtime_reliability.test_memory_and_events -v  # 3/3 lo
 ## Project State & Roadmap
 
 - **[`PROJECT_STATE.md`](PROJECT_STATE.md)** — full long-term context snapshot: verified code anchor and toolchain versions, official scorecards and measured metrics, module-to-file ownership map, current capability boundaries, audited non-bugs (e.g. `NVML` compatibility driver version and VMM attribute gating), and build/deploy/rollback recipes.
-- **[`ROADMAP.md`](ROADMAP.md)** — phased development plan toward a commercial `sm_86` v1.0: `mma.sync`→XMX `dpas` and CC-bypass retirement, ESIMD GEMM/GDN/MoE/paged-prefill kernels with ISA-level tuning, Level Zero graph capture 2.0 and low-VA stream-ordered VMM, MoE expert streaming for running large quantized models on 16 GB VRAM, and packaging/ABI/CI release gates.
+- **[`ROADMAP.md`](ROADMAP.md)** — phased development plan toward a commercial `sm_86` v1.0: `mma.sync`→XMX `dpas` and CC-bypass retirement, ESIMD GEMM/GDN/MoE/paged-prefill kernels with ISA-level tuning, Level Zero graph capture 2.0 and low-VA stream-ordered VMM, MoE expert streaming for running large quantized models on 16 GB VRAM, and packaging/ABI/CI release gates. Includes the **MUSA / `torchada` benchmarking revision** (Section 1 Principle 5 and Section 1.1): `torch.library` custom-op exposure of ESIMD kernels, prebuilt zero-compiler installation pulled into Phase 0, workaround/health-probe governance, device CC vs per-module `target_sm` decoupling, and the Never-Silent-Wrong three-tier semantic contract.
 
 ---
 
