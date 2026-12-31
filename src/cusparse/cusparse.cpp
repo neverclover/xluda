@@ -22,7 +22,6 @@
 
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
-#include "../cufft/cu_shared_uvm_compat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1298,7 +1297,6 @@ extern "C" {
 // --- Context / Stream / Version / Error / PointerMode ---
 
 cusparseStatus_t cusparseCreate(cusparseHandle_t* handle) {
-    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUSPARSE_STATUS_INVALID_VALUE;
     if (a770_init() != 0) return CUSPARSE_STATUS_NOT_INITIALIZED;
     *handle = new (std::nothrow) cusparseContext();

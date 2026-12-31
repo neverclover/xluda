@@ -29,7 +29,6 @@
 
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
-#include "../cufft/cu_shared_uvm_compat.h"
 
 namespace a770_cusolver {
 
@@ -1736,7 +1735,6 @@ int cusolverGetProperty(int type, int* value) {
 }
 
 int cusolverDnCreate(cusolverDnContext** handle) {
-    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUSOLVER_STATUS_INVALID_VALUE;
     a770_init();
     auto* ctx = new (std::nothrow) cusolverDnContext();
@@ -2307,7 +2305,6 @@ int cusolverDnXgesvd(cusolverDnContext* h, cusolverDnParams* params,
 }
 
 int cusolverSpCreate(void* handle) {
-    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUSOLVER_STATUS_INVALID_VALUE;
     return cusolverDnCreate(reinterpret_cast<cusolverDnContext**>(handle));
 }

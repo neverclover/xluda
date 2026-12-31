@@ -1,5 +1,4 @@
 #include "cublas_common.hpp"
-#include "../cufft/cu_shared_uvm_compat.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -2192,7 +2191,6 @@ extern "C" {
  * ========================================================================= */
 cublasStatus_t cublasCreate_v2(cublasHandle_t* handle) {
     CUBLAS_TRY
-    a770_cu_uvm_compat::ensure_cupy_runtime_uvm_compat();
     if (!handle) return CUBLAS_STATUS_INVALID_VALUE;
     if (a770_init() != 0) return CUBLAS_STATUS_NOT_INITIALIZED;
     auto* ctx = new (std::nothrow) cublasContext();
