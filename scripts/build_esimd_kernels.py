@@ -217,6 +217,10 @@ def main():
         ("rope_packed_f16", "rope_packed_f16.cpp", "rope_packed_f16", 16),
         ("kv_append_f16", "kv_append_paged_f16.cpp", "kv_append_paged_f16", 21),
         ("gemv_bf16_t2b_opt", "gemv_bf16_opt.cpp", "gemv_bf16_t2b_opt", 5),
+        ("swiglu_bf16_opt", "swiglu_bf16_opt.cpp", "swiglu_bf16_opt", 4),
+        ("row_absmax_f16_opt", "row_absmax_f16_opt.cpp", "row_absmax_f16_opt", 4),
+        ("gemm_skinny_f16_opt", "gemm_skinny_f16_opt.cpp", "gemm_skinny_f16_opt", 6),
+        ("int8_dot_gemv_i32_opt", "int8_dot_gemv_i32_opt.cpp", "int8_dot_gemv_i32_opt", 5),
     ]
     # LayerNorm opt shares one compiled .zebin across fixed-group-size bx bucket stems
     # (group size is bound on the native kernel handle via zeKernelSetGroupSize, not baked in .zebin).

@@ -21,7 +21,7 @@ wrappers ``try_layernorm`` / ``try_softmax`` / ``try_gemv`` (and ``try_rmsnorm``
 ``device.type == 'xpu'`` and return ``None`` for CPU tensors. Their per-process env switches
 ``CUDA_A770_ESIMD_LN``, ``CUDA_A770_ESIMD_SOFTMAX``, ``CUDA_A770_ESIMD_GEMV`` and
 ``CUDA_A770_ESIMD_NATIVE_LAUNCH`` are read once per process (cached), default enabled.
-Self-written opt stems (38 total registered): ``gemv_bf16_t2b_opt`` (bx=32, sig pppii) and
+Self-written opt stems (42 total registered): ``gemv_bf16_t2b_opt`` (bx=32, sig pppii) and
 ``layernorm_f16_t2b_opt_bx16``/``_bx48`` (sig ppppif; same compiled DG2 image instantiated at
 two fixed group sizes). Opt-in preference envelopes above fall back to Aurex stems on miss/failure.
 Observability: ``get_stats()`` returns per-path launch counters, fallback reasons and errors.
@@ -92,6 +92,10 @@ _KERNEL_SPECS = {
     "gemv_bf16_r3": _KernelSpec("gemv_bf16_r3", 256, ("ppp" + "iii")),
     "gemv_bf16_r4": _KernelSpec("gemv_bf16_r4", 256, ("ppp" + "iii")),
     "gemv_bf16_t2b_opt": _KernelSpec("gemv_bf16_t2b_opt", 32, "pppii"),
+    "swiglu_bf16_opt": _KernelSpec("swiglu_bf16_opt", 32, "ppii"),
+    "row_absmax_f16_opt": _KernelSpec("row_absmax_f16_opt", 32, "ppii"),
+    "gemm_skinny_f16_opt": _KernelSpec("gemm_skinny_f16_opt", 16, "pppiii"),
+    "int8_dot_gemv_i32_opt": _KernelSpec("int8_dot_gemv_i32_opt", 8, "pppii"),
     "gemv_f16_r1": _KernelSpec("gemv_f16_r1", 128, ("ppp" + "iii")),
     "gemv_f16_r2": _KernelSpec("gemv_f16_r2", 128, ("ppp" + "iii")),
     "gemv_f16_r3": _KernelSpec("gemv_f16_r3", 128, ("ppp" + "iii")),
@@ -183,6 +187,65 @@ _ESIMD_SOFTMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_SOFTMAX", "1") != "0"
 _ESIMD_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_GEMV", "1") != "0"
 _ESIMD_GEMV_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_GEMV_OPT", "1") != "0"
 _ESIMD_LN_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_LN_OPT", "1") != "0"
+_ESIMD_SWIGLU_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_SWIGLU_OPT", "1") != "0"
+_ESIMD_ROW_ABSMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_ROW_ABSMAX", "1") != "0"
+_ESIMD_SKINNY_GEMM_ENABLED = os.environ.get("CUDA_A770_ESIMD_SKINNY_GEMM", "1") != "0"
+_ESIMD_INT8_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_INT8_GEMV", "1") != "0"
+
+
+def _swiglu_bf16_opt_preferred(rows: int, cols: int) -> bool:
+    """Measured BF16 SwiGLU winning envelope for swiglu_bf16_opt vs torch BF16 chain.
+
+    Requires cols % 8 == 0 (16B vector alignment on gate/value/tail). Measured via XPU
+    event pipelined loops with _launch wrapper path:
+      - 1 <= rows <= 512 and 8 <= cols <= 8192: 1.43x..3.5x vs torch BF16 chain (~4-5.8x vs ops FP32 fallback)
+      - 1 <= rows <= 64 and 8192 < cols <= 16384: 20 interior/corner points min 1.85x, mean 2.58x vs torch BF16 chain
+    """
+    if rows < 1 or cols < 8 or (cols % 8) != 0:
+        return False
+    if cols <= 8192 and rows <= 512:
+        return True
+    if cols <= 16384 and rows <= 64:
+        return True
+    return False
+
+
+def _row_absmax_f16_preferred(rows: int, cols: int) -> bool:
+    """Measured FP16 row absmax envelope (row_absmax_f16_opt vs torch abs+amax)."""
+    return 1 <= rows <= 1024 and 1 <= cols <= 8192
+
+
+def _mm_skinny_f16_opt_preferred(m: int, n: int, k: int) -> bool:
+    """Measured skinny DPAS GEMM envelope where it beats torch.mm across all M in {1,4,16,32}.
+
+    Measured on pre-packed direct native loop vs pipelined torch.mm: 24 random interior
+    points of N in [64,1024] (N%16==0) x K in [256,2048] (K%16==0) gave min speedup over all
+    M in {1,4,16,32} of 1.426x (mean 1.822x). Larger N/K regress to oneMKL so stay excluded.
+    """
+    if m not in (1, 4, 16, 32):
+        return False
+    return 64 <= n <= 1024 and (n % 16) == 0 and 256 <= k <= 2048 and (k % 16) == 0
+
+
+def _mm_skinny_f16_grid(m: int, n: int, k: int):
+    """Return (gx, r_tile) for gemm_skinny_f16_opt when preferred, else None.
+
+    Kernel template dispatch uses R=1 for M=1, R=4 for M=4 and R=8 for M=16/32;
+    gx = (M // R) * (N // 16) workgroups of bx=16 threads.
+    """
+    if not _mm_skinny_f16_opt_preferred(m, n, k):
+        return None
+    r_tile = 1 if m == 1 else (4 if m == 4 else 8)
+    return (m // r_tile) * (n // 16), r_tile
+
+
+def _int8_gemv_i32_preferred(m: int, k: int) -> bool:
+    """Measured exact INT8 dot GEMV envelope (K <= 16384 < 65536 overflow bound).
+
+    Produces exact int32 sums; vs torch FP16 dequant mv measured 3.96x..7.84x faster
+    across interior points (and 4.25x..9.31x vs torch FP32 mv).
+    """
+    return 1 <= m <= 4096 and 1 <= k <= 16384
 
 
 def _gemv_bf16_opt_preferred(m_dim: int, k_dim: int) -> bool:
@@ -1495,4 +1558,172 @@ def try_kv_append_paged(k_cache, v_cache, k_new, v_new, block_table, seq_lens_gp
         return seq_after if ok else None
     except Exception as e:
         _note_exception("try_kv_append_paged", e)
+        return None
+
+
+def try_swiglu(input_t, out=None):
+    """Whitelisted SwiGLU for FP16 (via try_silu_and_mul) and BF16 (swiglu_bf16_opt stem).
+
+    Input last dimension is 2*cols (gate first, value second). BF16 requires cols % 8 == 0,
+    16-byte aligned input/output pointers and measured envelope _swiglu_bf16_opt_preferred.
+    Returns `out` tensor or None on guard miss / non-whitelist / failed launch (caller owns
+    PyTorch fallback). Env switches (read once per process): CUDA_A770_ESIMD_SWIGLU_OPT=0
+    disables BF16 opt stem; FP16 behavior matches try_silu_and_mul.
+    """
+    try:
+        import torch
+        if input_t.dtype == torch.float16:
+            return try_silu_and_mul(input_t, out)
+        if not _ESIMD_SWIGLU_OPT_ENABLED or input_t.dtype != torch.bfloat16:
+            return None
+        if input_t.ndim < 1 or not input_t.is_contiguous() or input_t.requires_grad:
+            return None
+        if input_t.device.type != "xpu" or input_t.shape[-1] % 2 != 0:
+            return None
+        cols = int(input_t.shape[-1]) // 2
+        rows = int(input_t.numel()) // int(input_t.shape[-1]) if input_t.shape[-1] else 0
+        if cols <= 0 or rows <= 0 or int(input_t.numel()) != rows * 2 * cols:
+            return None
+        if not _swiglu_bf16_opt_preferred(rows, cols):
+            return None
+        out_shape = tuple(input_t.shape[:-1]) + (cols,)
+        if out is None:
+            out_t = torch.empty(out_shape, dtype=torch.bfloat16, device=input_t.device)
+        else:
+            if out.dtype != torch.bfloat16 or tuple(out.shape) != out_shape or not out.is_contiguous() or out.device != input_t.device:
+                return None
+            out_t = out
+        xp, op = int(input_t.data_ptr()), int(out_t.data_ptr())
+        if (xp | op) & 15:
+            return None
+        gx = rows * ((cols + 511) // 512)
+        ok = _launch("swiglu_bf16_opt", gx, (xp, op, cols, rows), xp, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_swiglu", e)
+        return None
+
+
+def try_row_absmax_f16(input_t, out=None):
+    """Whitelisted last-dim row absmax FP16 -> FP32 [..., ] via row_absmax_f16_opt.
+
+    No divisibility constraint on cols (2-byte input alignment / 4-byte output alignment only).
+    Requires 1 <= rows <= 1024 and 1 <= cols <= 8192 and contiguous inference tensor on XPU.
+    Set CUDA_A770_ESIMD_ROW_ABSMAX=0 to disable.
+    """
+    try:
+        import torch
+        if not _ESIMD_ROW_ABSMAX_ENABLED or input_t.dtype != torch.float16:
+            return None
+        if input_t.ndim < 1 or not input_t.is_contiguous() or input_t.requires_grad or input_t.device.type != "xpu":
+            return None
+        cols = int(input_t.shape[-1])
+        if cols <= 0:
+            return None
+        rows = int(input_t.numel()) // cols
+        if rows <= 0 or not _row_absmax_f16_preferred(rows, cols):
+            return None
+        out_shape = tuple(input_t.shape[:-1])
+        if out is None:
+            out_t = torch.empty(out_shape, dtype=torch.float32, device=input_t.device)
+        else:
+            if out.dtype != torch.float32 or tuple(out.shape) != out_shape or not out.is_contiguous() or out.device != input_t.device:
+                return None
+            out_t = out
+        xp, op = int(input_t.data_ptr()), int(out_t.data_ptr())
+        if (op & 3) != 0:
+            return None
+        gx = (rows + 31) // 32
+        ok = _launch("row_absmax_f16_opt", gx, (xp, op, cols, rows), xp, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_row_absmax_f16", e)
+        return None
+
+
+def try_mm_skinny_f16(a, b, out=None):
+    """Whitelisted skinny DPAS C = A @ B (row-major A [M,K], B [K,N]) for M in {1,4,16,32}.
+
+    Restricted to measured winning envelope N in [64,1024], K in [256,2048] (both %16==0)
+    where gemm_skinny_f16_opt beats torch.mm for all four M values (interior min 1.426x).
+    Returns FP16 `out` or None on miss/failure. Set CUDA_A770_ESIMD_SKINNY_GEMM=0 to disable.
+
+    Opt-in helper only (never called by default shims). Layer honesty: pure kernel GPU
+    time in L0 command-list replay is ~19-21 us at small tiles and tight pre-packed loops
+    beat torch.mm, but per-call Python wrapper + allocation in eager calls (~120-135 us
+    pipelined) is at parity/slower than C++ torch.mm (~117-121 us). Best used inside L0
+    command-list replay chains or repeated static-buffer loops; pass `out=` to avoid
+    per-call output allocation.
+    """
+    try:
+        import torch
+        if not _ESIMD_SKINNY_GEMM_ENABLED:
+            return None
+        if a.dtype != torch.float16 or b.dtype != torch.float16 or a.ndim != 2 or b.ndim != 2:
+            return None
+        if a.requires_grad or b.requires_grad or not a.is_contiguous() or not b.is_contiguous():
+            return None
+        if a.device.type != "xpu" or b.device != a.device:
+            return None
+        m, k = int(a.shape[0]), int(a.shape[1])
+        if int(b.shape[0]) != k:
+            return None
+        n = int(b.shape[1])
+        g = _mm_skinny_f16_grid(m, n, k)
+        if g is None:
+            return None
+        gx = g[0]
+        if out is None:
+            out_t = torch.empty((m, n), dtype=torch.float16, device=a.device)
+        else:
+            if out.dtype != torch.float16 or tuple(out.shape) != (m, n) or not out.is_contiguous() or out.device != a.device:
+                return None
+            out_t = out
+        ap, bp, cp = int(a.data_ptr()), int(b.data_ptr()), int(out_t.data_ptr())
+        if (ap | bp | cp) == 0:
+            return None
+        ok = _launch("gemm_skinny_f16_opt", gx, (ap, bp, cp, m, n, k), ap, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_mm_skinny_f16", e)
+        return None
+
+
+def try_int8_gemv_i32(weight_i8, x_i8, out=None):
+    """Whitelisted exact signed INT8 dot GEMV y = w[m,:] . x[:] into int32 via DP4A stem.
+
+    Requires w [M, K] and x [K] contiguous int8 on same XPU device, out int32 [M] 4-byte
+    aligned, and 1 <= M <= 4096, 1 <= K <= 16384 (measured winning & overflow-safe envelope).
+    Results are exact integers (verified by torch.equal against int64 CPU reference).
+    Returns `out` or None. Set CUDA_A770_ESIMD_INT8_GEMV=0 to disable.
+    """
+    try:
+        import torch
+        if not _ESIMD_INT8_GEMV_ENABLED:
+            return None
+        if weight_i8.dtype != torch.int8 or x_i8.dtype != torch.int8:
+            return None
+        if weight_i8.ndim != 2 or x_i8.ndim != 1:
+            return None
+        if not weight_i8.is_contiguous() or not x_i8.is_contiguous():
+            return None
+        if weight_i8.device.type != "xpu" or x_i8.device != weight_i8.device:
+            return None
+        m, k = int(weight_i8.shape[0]), int(weight_i8.shape[1])
+        if int(x_i8.shape[0]) != k or not _int8_gemv_i32_preferred(m, k):
+            return None
+        if out is None:
+            out_t = torch.empty((m,), dtype=torch.int32, device=weight_i8.device)
+        else:
+            if out.dtype != torch.int32 or tuple(out.shape) != (m,) or not out.is_contiguous() or out.device != weight_i8.device:
+                return None
+            out_t = out
+        wp, xp, yp = int(weight_i8.data_ptr()), int(x_i8.data_ptr()), int(out_t.data_ptr())
+        if (yp & 3) != 0 or wp == 0 or xp == 0:
+            return None
+        gx = (m + 7) // 8
+        ok = _launch("int8_dot_gemv_i32_opt", gx, (wp, xp, yp, m, k), wp, torch)
+        return out_t if ok else None
+    except Exception as e:
+        _note_exception("try_int8_gemv_i32", e)
         return None

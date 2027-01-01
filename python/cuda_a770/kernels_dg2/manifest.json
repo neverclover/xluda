@@ -242,6 +242,34 @@
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS21layernorm_f16_t2b_opt",
       "num_args": 6
+    },
+    "swiglu_bf16_opt.zebin": {
+      "sha256": "3e533489b6a99ecc9194df7f19db83ae9161fdf388d64b381215d58d617d0004",
+      "bytes": 8672,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS14W32SiluMulBF16",
+      "num_args": 4
+    },
+    "row_absmax_f16_opt.zebin": {
+      "sha256": "c462cd569c4cbf04a857694850657e4b3b3e3aa9878e091db1fbb01ef91a7486",
+      "bytes": 16712,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS21W32RowAbsmaxF16Kernel",
+      "num_args": 4
+    },
+    "gemm_skinny_f16_opt.zebin": {
+      "sha256": "638555ec9b32dd756aa2190778f44e73ee91dfc7b74f6c0d2ccc85e01f787c8d",
+      "bytes": 81680,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS16W32GemmSkinnyF16",
+      "num_args": 6
+    },
+    "int8_dot_gemv_i32_opt.zebin": {
+      "sha256": "ce82a078a6b7bdc1cfb5c5851d9b1c7f6c2674f9972120843d7374e68a52ebf5",
+      "bytes": 12472,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS23W32Int8DotGemvI32Kernel",
+      "num_args": 5
     }
   },
   "custom_kernel_sources": "src/esimd_kernels (XLUDA custom ESIMD kernels: paged decode, activation/norm, opt BF16 GEMV & FP16 LayerNorm; math reference Aurex MIT, scripts/build_esimd_kernels.py)"

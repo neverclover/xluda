@@ -85,7 +85,8 @@ class FastDispatch:
     """A per-launcher cache. Create a new instance to change operation switches."""
 
     def __init__(self, esimd_l0_module, *, enable_ln=True, enable_softmax=True,
-                 enable_gemv=True, enable_rmsnorm=True, enable_ln_opt=True, enable_gemv_opt=True):
+                 enable_gemv=True, enable_rmsnorm=True, enable_ln_opt=True, enable_gemv_opt=True, enable_swiglu=True,
+                 enable_mm_skinny=False):
         import torch
 
         es = self._es = esimd_l0_module
@@ -117,6 +118,8 @@ class FastDispatch:
             self._rms = enabled and enable_rmsnorm
             self._ln_opt = self._ln and bool(enable_ln_opt) and getattr(es, "_ESIMD_LN_OPT_ENABLED", False)
             self._gemv_opt = self._linear and bool(enable_gemv_opt) and getattr(es, "_ESIMD_GEMV_OPT_ENABLED", False)
+            self._swiglu_enabled = bool(enable_swiglu) and getattr(es, "_ESIMD_SWIGLU_OPT_ENABLED", True)
+            self._mm_skinny_enabled = bool(enable_mm_skinny) and getattr(es, "_ESIMD_SKINNY_GEMM_ENABLED", True)
             lib = es._native_lib() if enabled and es._native_launch_allowed() else None
             self._native = lib.a770_lb_launch if lib is not None else None
 
@@ -305,6 +308,89 @@ class FastDispatch:
         except Exception as exc:
             self._es._note_exception("fast_linear", exc)
             return None
+
+
+
+    def swiglu(self, x):
+        """Fast packed SwiGLU for contiguous BF16 [..., 2*cols] -> [..., cols].
+
+        Uses swiglu_bf16_opt pre-packed writer inside measured envelope; returns None on
+        guard miss / non-whitelist / failed submit (caller owns fallback, or use try_swiglu).
+        FP16 delegates to launcher try_silu_and_mul for convenience.
+        """
+        try:
+            if not self._swiglu_enabled or not x.is_xpu or x.requires_grad or not x.is_contiguous() or x.is_neg():
+                return None
+            if x.dtype is not self._bf:
+                return self._es.try_silu_and_mul(x) if x.dtype is self._half else None
+            shape = x.shape
+            if not shape or int(shape[-1]) % 2 != 0:
+                return None
+            cols = int(shape[-1]) // 2
+            denom = int(shape[-1])
+            if cols <= 0 or int(x.numel()) % denom != 0:
+                return None
+            rows = int(x.numel()) // denom
+            if rows <= 0 or cols < 8 or cols % 8 != 0:
+                return None
+            pref = getattr(self._es, "_swiglu_bf16_opt_preferred", None)
+            if pref is None or not pref(rows, cols):
+                return None
+            out_shape = tuple(shape[:-1]) + (cols,)
+            if len(out_shape) == 2 and out_shape[0] > 1 and out_shape[1] > 1 and self._empty_2d is not None:
+                y = self._empty_2d(out_shape, (cols, 1), self._bf)
+            else:
+                y = x.new_empty(out_shape)
+            xp, yp = x.data_ptr(), y.data_ptr()
+            if not (xp and yp) or (xp | yp) & 15:
+                return None
+            gx = rows * ((cols + 511) // 512)
+            return y if self._submit("swiglu_bf16_opt", gx, (xp, yp, cols, rows), x.get_device()) else None
+        except Exception as exc:
+            self._es._note_exception("fast_swiglu", exc)
+            return None
+
+
+
+
+    def mm_skinny(self, a, b, out=None):
+        """Pre-packed skinny DPAS C = A @ B via gemm_skinny_f16_opt inside measured envelope.
+
+        Returns None on guard/envelope miss or submit failure; caller falls back to torch.mm.
+        Pass preallocated contiguous FP16 `out` (M,N) to avoid per-call allocation.
+        """
+        try:
+            if not self._mm_skinny_enabled or a.dtype is not self._half or b.dtype is not self._half:
+                return None
+            if a.ndim != 2 or b.ndim != 2 or a.requires_grad or b.requires_grad or not a.is_contiguous() or not b.is_contiguous() or not a.is_xpu or b.device != a.device:
+                return None
+            m, k = int(a.shape[0]), int(a.shape[1])
+            if int(b.shape[0]) != k:
+                return None
+            n = int(b.shape[1])
+            g_fn = getattr(self._es, "_mm_skinny_f16_grid", None)
+            if g_fn is None:
+                return None
+            g = g_fn(m, n, k)
+            if g is None:
+                return None
+            if out is None:
+                if m > 1 and n > 1 and self._empty_2d is not None:
+                    c = self._empty_2d((m, n), (n, 1), self._half)
+                else:
+                    c = a.new_empty((m, n))
+            else:
+                if out.dtype is not self._half or tuple(out.shape) != (m, n) or not out.is_contiguous() or out.device != a.device:
+                    return None
+                c = out
+            ap, bp, cp = a.data_ptr(), b.data_ptr(), c.data_ptr()
+            if not (ap and bp and cp):
+                return None
+            return c if self._submit("gemm_skinny_f16_opt", g[0], (ap, bp, cp, m, n, k), a.get_device()) else None
+        except Exception as exc:
+            self._es._note_exception("fast_mm_skinny", exc)
+            return None
+
 
     def rmsnorm(self, x, weight, eps=1e-6):
         try:

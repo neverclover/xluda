@@ -11,8 +11,9 @@ one dispatcher call. Import the module once before eager or compiled use::
     writes = cuda_a770.ops.get_ops_summary()["mutates_args"]
 
 * swiglu takes packed [..., 2 * cols] (gate followed by value) and returns
-  [..., cols]. ESIMD treats the leading dimensions of contiguous FP16 input
-  as rows. The fallback uses FP32 arithmetic and restores the input dtype.
+  [..., cols]. BF16 tries FastDispatch.swiglu and esimd_l0.try_swiglu self-written
+  opt stem on measured envelopes; FP16 uses try_silu_and_mul. The fallback uses
+  FP32 arithmetic and restores the input dtype.
 * rmsnorm normalizes the last dimension with one weight per column.
 * rope_packed rotates all D channels of [tokens, heads, D] Q and K. The
   head counts may differ. indptr holds batch boundaries and offsets holds
@@ -82,7 +83,15 @@ def swiglu(x: Tensor) -> Tensor:
     if x.ndim == 0 or x.shape[-1] % 2:
         raise ValueError("swiglu expects an even last dimension")
     if x.device.type == "xpu":
-        out = esimd_l0.try_silu_and_mul(x)
+        if _OPS_FD_ENABLED and x.dtype == torch.bfloat16:
+            fd = _get_fast_dispatch()
+            if fd is not None:
+                out = fd.swiglu(x)
+                if out is not None:
+                    return out
+        out = esimd_l0.try_swiglu(x)
+        if out is not None:
+            return out
         if out is not None:
             return out
 

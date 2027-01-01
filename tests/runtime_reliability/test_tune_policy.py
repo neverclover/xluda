@@ -86,8 +86,8 @@ class TunePolicyTests(unittest.TestCase):
 
     def test_real_kernel_specs(self):
         stems = tp.load_allowed_stems_from_specs(SPEC_FILE)
-        self.assertEqual(len(stems), 38)
-        self.assertTrue({"layernorm_bf16_wg64", "gemv_bf16_r1", "softmax_f16", "gemv_bf16_t2b_opt", "layernorm_f16_t2b_opt_bx16", "layernorm_f16_t2b_opt_bx48"}.issubset(stems))
+        self.assertEqual(len(stems), 42)
+        self.assertTrue({"layernorm_bf16_wg64", "gemv_bf16_r1", "softmax_f16", "gemv_bf16_t2b_opt", "layernorm_f16_t2b_opt_bx16", "layernorm_f16_t2b_opt_bx48", "swiglu_bf16_opt", "row_absmax_f16_opt", "gemm_skinny_f16_opt", "int8_dot_gemv_i32_opt"}.issubset(stems))
         self.assertIn("kv_append_paged_f16", stems)
         self.assertEqual(tp.validate_entry(measurement(), stems), [])
         unknown = measurement(chosen_stem="nonexistent_kernel_xyz")

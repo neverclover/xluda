@@ -1,6 +1,6 @@
 """Production integration tests for XLUDA self-written opt BF16 GEMV & FP16 LayerNorm stems.
 
-Covers 38-stem manifest/_KERNEL_SPECS consistency, whitelist envelopes, esimd_l0 try_*
+Covers 42-stem manifest/_KERNEL_SPECS consistency, whitelist envelopes, esimd_l0 try_*
 routing + native counters + fallbacks + guards, FastDispatch default-off / opt-in flags,
 multi-stream isolation, L0 command-list replay with new stems, Python L0 native-off path,
 and torch.ops.xluda.* custom ops both FastDispatch tiers.
@@ -166,9 +166,9 @@ class OptGemvLnProductionTests(unittest.TestCase):
 
         return calls, patch.object(es, "_launch", side_effect=wrapped)
 
-    def test_01_specs_manifest_and_sha_38(self):
+    def test_01_specs_manifest_and_sha_42(self):
         es = self.es
-        self.assertEqual(len(es._KERNEL_SPECS), 38)
+        self.assertEqual(len(es._KERNEL_SPECS), 42)
         expected = {
             OPT_GEMV: (32, "pppii"),
             OPT_LN16: (16, "ppppif"),
@@ -182,7 +182,7 @@ class OptGemvLnProductionTests(unittest.TestCase):
             self.assertEqual(spec.sig, sig)
         manifest = json.loads((KERNEL_DIR / "manifest.json").read_text(encoding="utf-8"))
         files = sorted(p.stem for p in KERNEL_DIR.glob("*.zebin"))
-        self.assertEqual(len(files), 38)
+        self.assertEqual(len(files), 42)
         self.assertEqual(sorted(k[:-6] for k in manifest["kernels"]), files)
         self.assertEqual(sorted(es._KERNEL_SPECS.keys()), files)
         for fname, info in manifest["kernels"].items():
@@ -198,13 +198,13 @@ class OptGemvLnProductionTests(unittest.TestCase):
             manifest["kernels"][f"{OPT_LN48}.zebin"]["sha256"],
         )
 
-    def test_02_manifest_auditor_clean_38(self):
+    def test_02_manifest_auditor_clean_42(self):
         audit = _load("_opt_prod_audit", ROOT / "scripts/audit_esimd_manifest.py")
         report = audit.audit_kernel_dir(KERNEL_DIR, SHIMS / "esimd_l0.py")
         self.assertTrue(report["ok"], report["issues"])
-        self.assertEqual(report["zebin_count"], 38)
-        self.assertEqual(report["manifest_count"], 38)
-        self.assertEqual(report["registered_count"], 38)
+        self.assertEqual(report["zebin_count"], 42)
+        self.assertEqual(report["manifest_count"], 42)
+        self.assertEqual(report["registered_count"], 42)
         self.assertEqual(report["unregistered_count"], 0)
         self.assertEqual(report["issues"], {k: [] for k in report["issues"]})
 
