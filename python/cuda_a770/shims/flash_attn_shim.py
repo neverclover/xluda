@@ -584,6 +584,40 @@ def flash_attn_with_kvcache(
     if (k is None) != (v is None):
         raise ValueError("k and v must both be provided or both be None")
 
+    # Combined 2-kernel L0-replay / pre-packed KV append + paged decode fast path (strict subset of fast conditions).
+    if (
+        has_new_kv
+        and cache_batch_idx is None
+        and rotary_cos is None
+        and rotary_sin is None
+        and block_table is not None
+        and sq == 1
+        and cache_leftpad is None
+        and alibi_slopes is None
+        and not return_softmax_lse
+        and (softcap is None or float(softcap) <= 0.0)
+        and (window_size is None or len(window_size) < 1 or window_size[0] is None or int(window_size[0]) < 0)
+        and q.dtype == torch.float16
+        and k_cache.dtype == torch.float16
+        and v_cache.dtype == torch.float16
+        and q.is_contiguous()
+        and not q.requires_grad
+        and isinstance(cache_seqlens, torch.Tensor)
+        and cache_seqlens.dtype == torch.int32
+        and cache_seqlens.device == device
+        and cache_seqlens.is_contiguous()
+    ):
+        try:
+            from . import esimd_l0 as _esimd_l0_c
+            fast_pair = _esimd_l0_c.try_kv_append_and_paged_decode(
+                q.squeeze(1), k_cache, v_cache, k, v, block_table, cache_seqlens, int(k_cache.shape[1]), softmax_scale
+            )
+        except Exception:
+            fast_pair = None
+        if fast_pair is not None:
+            return fast_pair[0].unsqueeze(1).contiguous()
+
+
     # Resolve starting cache sequence lengths (length already present before appending k/v)
     if cache_seqlens is None:
         if has_new_kv:

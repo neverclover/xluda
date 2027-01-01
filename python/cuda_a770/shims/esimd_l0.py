@@ -191,6 +191,72 @@ _ESIMD_SWIGLU_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_SWIGLU_OPT", "1") !=
 _ESIMD_ROW_ABSMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_ROW_ABSMAX", "1") != "0"
 _ESIMD_SKINNY_GEMM_ENABLED = os.environ.get("CUDA_A770_ESIMD_SKINNY_GEMM", "1") != "0"
 _ESIMD_INT8_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_INT8_GEMV", "1") != "0"
+_DECODE_FAST_PATH_MODE_RAW = os.environ.get("CUDA_A770_DECODE_FAST_PATH", "auto")
+_DECODE_REPLAY_MOD_CACHE = None
+
+
+def _normalize_decode_fast_path(v) -> str:
+    s = str(v or "").strip().lower()
+    if s in ("0", "off", "false", "no", "disable", "disabled"):
+        return "off"
+    if s in ("replay", "direct", "auto"):
+        return s
+    return "auto"
+
+
+_DECODE_FAST_PATH_MODE = _normalize_decode_fast_path(_DECODE_FAST_PATH_MODE_RAW)
+
+
+def _decode_replay_module():
+    global _DECODE_REPLAY_MOD_CACHE
+    if _DECODE_REPLAY_MOD_CACHE is not None:
+        return _DECODE_REPLAY_MOD_CACHE
+    try:
+        from . import decode_replay as _pkg_dr
+        _DECODE_REPLAY_MOD_CACHE = _pkg_dr
+        return _pkg_dr
+    except Exception:
+        pass
+    try:
+        import importlib.util as _ilu
+        cached = sys.modules.get("_esimd_l0_decode_replay")
+        if cached is not None:
+            _DECODE_REPLAY_MOD_CACHE = cached
+            return cached
+        p = pathlib.Path(__file__).resolve().parent / "decode_replay.py"
+        if not p.is_file():
+            return None
+        spec = _ilu.spec_from_file_location("_esimd_l0_decode_replay", p)
+        mod = _ilu.module_from_spec(spec)
+        sys.modules["_esimd_l0_decode_replay"] = mod
+        spec.loader.exec_module(mod)
+        _DECODE_REPLAY_MOD_CACHE = mod
+        return mod
+    except Exception:
+        return None
+
+
+def get_decode_replay_executor():
+    """Return the shared DecodeChainExecutor singleton used by decode fast paths (or None)."""
+    dr = _decode_replay_module()
+    _sm = sys.modules.get(__name__)
+    if dr is None or _sm is None:
+        return None
+    return dr.get_executor(_sm)
+
+
+def get_decode_replay_stats() -> dict:
+    """Return stats snapshot of the shared DecodeChainExecutor (initialized=False if unused)."""
+    ex = get_decode_replay_executor()
+    if ex is None:
+        return {"initialized": False}
+    out = ex.stats()
+    out["initialized"] = True
+    return out
+
+
+def _vals_int_ptrs(vals_t, torch_mod) -> tuple:
+    return tuple(int(v.data_ptr()) if isinstance(v, torch_mod.Tensor) else v for v in vals_t)
 
 
 def _swiglu_bf16_opt_preferred(rows: int, cols: int) -> bool:
@@ -1220,9 +1286,9 @@ def try_paged_sdpa_decode(
         dev = q.device
         if dev.type != "xpu":
             return None
-        ip32 = indptr.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
-        idx32 = indices.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
-        lpl32 = last_page_len.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        ip32 = indptr if (indptr.dtype == torch.int32 and indptr.is_contiguous() and indptr.device == dev) else indptr.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        idx32 = indices if (indices.dtype == torch.int32 and indices.is_contiguous() and indices.device == dev) else indices.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
+        lpl32 = last_page_len if (last_page_len.dtype == torch.int32 and last_page_len.is_contiguous() and last_page_len.device == dev) else last_page_len.to(device=dev, dtype=torch.int32, non_blocking=True).contiguous()
 
         pos_str = str(pos_encoding_mode or "NONE").upper()
         if pos_str not in ("NONE", "ROPE_LLAMA"):
@@ -1232,6 +1298,59 @@ def try_paged_sdpa_decode(
         out = torch.empty((b, hq, d), dtype=torch.float16, device=dev)
         if (q.data_ptr() | k_cache.data_ptr() | v_cache.data_ptr() | out.data_ptr()) & 63:
             return None
+
+        if _DECODE_FAST_PATH_MODE != "off" and pos_str == "NONE" and _native_launch_allowed():
+            dr = _decode_replay_module()
+            _sm = sys.modules.get(__name__)
+            if dr is not None and _sm is not None:
+                try:
+                    ex = dr.get_executor(_sm)
+                    qptr_now = int(torch.xpu.current_stream().sycl_queue)
+                    rt = _rt()
+                    _is_imm = True
+                    dev_idx = int(dev.index if dev.index is not None else torch.xpu.current_device())
+                    if rt is not None:
+                        try:
+                            _q_tmp, _ctx_tmp, _nat_tmp, is_imm_val = rt._stream_info(torch)
+                            _is_imm = bool(is_imm_val)
+                        except Exception:
+                            _is_imm = True
+                    stem = "paged_decode_f16_d128" if d == 128 else "paged_decode_f16_d64"
+                    gkey = ("fi_paged_pd", int(dev_idx), qptr_now, int(b), int(hq), int(d), int(hkv), int(ps), int(layout_is_hnd), float(scale_f))
+                    seq_lens_s = ex.get_scratch(gkey, "seq_lens", (b,), torch.int32, dev)
+                    rn_meta = (ip32, lpl32, seq_lens_s, int(ps), int(b))
+                    rn_pd = (q, k_cache, v_cache, out, seq_lens_s, ip32, idx32, int(ps), int(layout_is_hnd), int(hq), int(hkv), float(scale_f))
+                    if len(rn_meta) == len(_KERNEL_SPECS["seq_lens_from_csr"].sig) and len(rn_pd) == len(_KERNEL_SPECS[stem].sig):
+                        nodes_i = [
+                            ("seq_lens_from_csr", (b + 63) // 64, _vals_int_ptrs(rn_meta, torch)),
+                            (stem, b * hq, _vals_int_ptrs(rn_pd, torch)),
+                        ]
+
+                        def _fb_paged(_sl=seq_lens_s, _out=out, _stem=stem, _q=q, _kc=k_cache, _vc=v_cache, _ip=ip32, _lpl=lpl32, _ix=idx32):
+                            ok_m = _launch("seq_lens_from_csr", (b + 63) // 64, (
+                                int(_ip.data_ptr()), int(_lpl.data_ptr()), int(_sl.data_ptr()), int(ps), int(b),
+                            ), int(_ip.data_ptr()), torch)
+                            if not ok_m:
+                                return False
+                            ok_p = _launch(_stem, b * hq, (
+                                int(_q.data_ptr()), int(_kc.data_ptr()), int(_vc.data_ptr()), int(_out.data_ptr()),
+                                int(_sl.data_ptr()), int(_ip.data_ptr()), int(_ix.data_ptr()),
+                                int(ps), int(layout_is_hnd), int(hq), int(hkv), float(scale_f),
+                            ), int(_q.data_ptr()), torch)
+                            return bool(ok_p)
+
+                        ok_fast = ex.execute(
+                            gkey,
+                            nodes=nodes_i,
+                            scratch_tensors=(seq_lens_s,),
+                            mode=_DECODE_FAST_PATH_MODE,
+                            is_immediate_stream=_is_imm,
+                            device_index=int(dev_idx),
+                            fallback_fn=_fb_paged,
+                        )
+                        return out if ok_fast else None
+                except Exception as _fe:
+                    _note_exception("try_paged_sdpa_decode_fast", _fe)
 
         gx_meta = (b + 63) // 64
         ok_meta = _launch("seq_lens_from_csr", gx_meta, (
@@ -1727,3 +1846,129 @@ def try_int8_gemv_i32(weight_i8, x_i8, out=None):
     except Exception as e:
         _note_exception("try_int8_gemv_i32", e)
         return None
+
+def try_kv_append_and_paged_decode(q_eff, k_cache, v_cache, k_new, v_new, block_table, seq_lens_in, page_size, scale=None):
+    """Combined opt-in 2-node chain: paged KV append (int32 inputs) then NHD paged decode.
+
+    Used by flash_attn_shim.flash_attn_with_kvcache fast path. Returns (out [B,Hq,D] fp16,
+    seq_after int32 [B]) or None on guard/envelope miss (caller runs legacy path).
+    `out` is freshly allocated per call; `seq_after` is stream-isolated internal scratch
+    owned by DecodeChainExecutor. KV append writes are idempotent so direct/legacy fallback
+    tiers safely overwrite identical results.
+    """
+    try:
+        import torch
+        if _DECODE_FAST_PATH_MODE == "off" or not _native_launch_allowed():
+            return None
+        if q_eff.dtype != torch.float16 or k_cache.dtype != torch.float16 or v_cache.dtype != torch.float16:
+            return None
+        if k_new.dtype != torch.float16 or v_new.dtype != torch.float16:
+            return None
+        if q_eff.requires_grad or k_cache.requires_grad or v_cache.requires_grad or k_new.requires_grad or v_new.requires_grad:
+            return None
+        if q_eff.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape or k_new.ndim != 4 or v_new.shape != k_new.shape:
+            return None
+        if not (q_eff.is_contiguous() and k_cache.is_contiguous() and v_cache.is_contiguous() and k_new.is_contiguous() and v_new.is_contiguous()):
+            return None
+        if block_table.dtype != torch.int32 or seq_lens_in.dtype != torch.int32:
+            return None
+        if block_table.ndim != 2 or not block_table.is_contiguous() or seq_lens_in.ndim != 1 or not seq_lens_in.is_contiguous():
+            return None
+
+        b, hq, d = (int(v) for v in q_eff.shape)
+        _, ps_k, hkv, d_k = (int(v) for v in k_cache.shape)
+        ps = int(page_size)
+        if b <= 0 or hq <= 0 or d not in (64, 128) or ps <= 0 or ps_k != ps or d_k != d or hkv <= 0 or (hq % hkv) != 0:
+            return None
+        if int(k_new.shape[0]) != b or int(k_new.shape[2]) != hkv or int(k_new.shape[3]) != d:
+            return None
+        sk_new = int(k_new.shape[1])
+        if sk_new <= 0 or int(block_table.shape[0]) != b or int(block_table.shape[1]) <= 0 or int(seq_lens_in.numel()) != b:
+            return None
+        dev = q_eff.device
+        if dev.type != "xpu" or v_cache.device != dev or k_new.device != dev or v_new.device != dev:
+            return None
+        if block_table.device != dev or seq_lens_in.device != dev:
+            return None
+        strides = tuple(int(s) for s in k_cache.stride())
+        if v_cache.stride() != k_cache.stride() or any(s < 0 or s >= (1 << 31) for s in strides):
+            return None
+        if int(block_table.stride(1)) != 1:
+            return None
+        bt_s0 = int(block_table.stride(0))
+        bt_cols = int(block_table.shape[1])
+        seq_s0 = int(seq_lens_in.stride(0))
+        if bt_s0 < 0 or bt_s0 >= (1 << 31) or bt_cols >= (1 << 31) or seq_s0 < 0 or seq_s0 >= (1 << 31):
+            return None
+        scale_f = (d ** -0.5) if scale is None else float(scale)
+        if scale_f <= 0.0 or not math.isfinite(scale_f):
+            return None
+        if (int(q_eff.data_ptr()) | int(k_cache.data_ptr()) | int(v_cache.data_ptr())) & 63:
+            return None
+
+        dr = _decode_replay_module()
+        _sm = sys.modules.get(__name__)
+        if dr is None or _sm is None:
+            return None
+        ex = dr.get_executor(_sm)
+        npg = int(k_cache.shape[0])
+        gx_kv = b * sk_new * hkv
+        gx_pd = b * hq
+        stem = "paged_decode_f16_d128" if d == 128 else "paged_decode_f16_d64"
+        qptr_now = int(torch.xpu.current_stream().sycl_queue)
+        dev_idx = int(dev.index if dev.index is not None else torch.xpu.current_device())
+        _is_imm = True
+        rt = _rt()
+        if rt is not None:
+            try:
+                _q_tmp, _ctx_tmp, _nat_tmp, is_imm_val = rt._stream_info(torch)
+                _is_imm = bool(is_imm_val)
+            except Exception:
+                _is_imm = True
+        gkey = ("kv_pd_fa", int(dev_idx), qptr_now, int(b), int(hq), int(hkv), int(d), int(ps), int(sk_new), int(bt_cols), float(scale_f))
+        seq_after = ex.get_scratch(gkey, "seq_after", (b,), torch.int32, dev)
+        out = torch.empty((b, hq, d), dtype=torch.float16, device=dev)
+        indptr_const = _get_cached_bt_indptr(torch, dev, b, bt_cols)
+
+        vals_kv_t = (
+            k_cache, v_cache, k_new, v_new, block_table, seq_lens_in, seq_after,
+            int(ps), int(hkv), int(d), int(sk_new),
+            strides[0], strides[1], strides[2], strides[3],
+            bt_s0, seq_s0, bt_cols, npg,
+            0, 0,
+        )
+        vals_pd_t = (
+            q_eff, k_cache, v_cache, out, seq_after, indptr_const, block_table,
+            int(ps), int(0), int(hq), int(hkv), float(scale_f),
+        )
+        if len(vals_kv_t) != len(_KERNEL_SPECS["kv_append_paged_f16"].sig):
+            return None
+        if len(vals_pd_t) != len(_KERNEL_SPECS[stem].sig):
+            return None
+
+        vals_kv_i = _vals_int_ptrs(vals_kv_t, torch)
+        vals_pd_i = _vals_int_ptrs(vals_pd_t, torch)
+        nodes_i = [("kv_append_paged_f16", gx_kv, vals_kv_i), (stem, gx_pd, vals_pd_i)]
+
+        def _fb_kv_pd():
+            ok1 = _launch("kv_append_paged_f16", gx_kv, vals_kv_i, int(k_cache.data_ptr()), torch)
+            if not ok1:
+                return False
+            return bool(_launch(stem, gx_pd, vals_pd_i, int(q_eff.data_ptr()), torch))
+
+        ok_fast = ex.execute(
+            gkey,
+            nodes=nodes_i,
+            scratch_tensors=(seq_after,),
+            mode=_DECODE_FAST_PATH_MODE,
+            is_immediate_stream=_is_imm,
+            device_index=int(dev_idx),
+            fallback_fn=_fb_kv_pd,
+        )
+        if not ok_fast:
+            return None
+        return out, seq_after
+    except Exception as e:
+        _note_exception("try_kv_append_and_paged_decode", e)
+        return None
+
