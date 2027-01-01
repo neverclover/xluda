@@ -57,6 +57,32 @@ without importing the shim. Review the routing rules when a guard changes.
     not any(t.requires_grad for t in (q, k, v, g, beta, qh, kh, vh, gh, bh))
     initial_state is None or not initial_state.requires_grad
 
+The 6 guards above gate the fallback ESIMD attempt after _gdr_prep_inputs.
+Ahead of _gdr_prep_inputs, the wrapper also has a single-launch fused BTHD
+prep fast path that only runs when the 14 conditions between the markers
+below all hold (in exact source order); on a prep hit it calls
+try_gdn_recurrent_f32 on the five prepared buffers and returns without
+calling _gdr_prep_inputs. gdn_prep_promoted_enabled=False in plan_gdn_routing
+models try_gdn_prep_bthd_f32 returning None (helper disabled or guard miss),
+not the process default of the CUDA_A770_ESIMD_GDN_PREP switch (which is "1").
+
+PREP_BRANCH_GUARDS_BEGIN
+    cu_seqlens is None
+    q.dtype == torch.float32
+    k.dtype == torch.float32
+    v.dtype == torch.float32
+    g.dtype == torch.float32
+    beta.dtype == torch.float32
+    not any(t.requires_grad for t in (q, k, v, g, beta))
+    initial_state is None or not initial_state.requires_grad
+    q.device.type == "xpu"
+    q.ndim == 4
+    k.ndim == 4
+    v.ndim == 4
+    g.ndim == 3 or (g.ndim == 4 and g.shape[-1] == 1)
+    beta.ndim == 3 or (beta.ndim == 4 and beta.shape[-1] == 1)
+PREP_BRANCH_GUARDS_END
+
 From the repository root, import plan_gdn_routing and validate_gdn_request
 from tools.gdn_fallback_parity_spec. Run the CPU tests, including the AST
 check and seeded routing cases, with this command.

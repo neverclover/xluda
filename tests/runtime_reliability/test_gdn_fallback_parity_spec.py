@@ -30,18 +30,28 @@ class SourceParityTests(unittest.TestCase):
         calls = [node for node in ast.walk(wrappers[0]) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Attribute)
                  and node.func.attr == "try_gdn_recurrent_f32"]
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
 
-        # Only accept conditions on the true branch leading to the actual call.
+        # Select the fallback ESIMD branch by its exact qh-based guard, not by
+        # assuming there is only one try_gdn_recurrent_f32 call in the wrapper.
         # A matching comment, string or neighboring function cannot satisfy this.
-        def dispatch_guard(body):
-            guards = [node for node in body if isinstance(node, ast.If)
-                      and any(calls[0] in ast.walk(stmt) for stmt in node.body)]
-            self.assertEqual(len(guards), 1, "check the wrapper's ESIMD control flow")
-            return guards[0]
+        def is_fallback_inner(node):
+            return (
+                isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp)
+                and isinstance(node.test.op, ast.And)
+                and any(ast.get_source_segment(source, v) == 'qh.device.type == "xpu"' for v in node.test.values)
+                and any(c in ast.walk(stmt) for c in calls for stmt in node.body)
+            )
 
-        outer = dispatch_guard(wrappers[0].body)
-        inner = dispatch_guard(outer.body)
+        outer_candidates = [
+            node for node in wrappers[0].body if isinstance(node, ast.If)
+            and ast.get_source_segment(source, node.test) == "cu_seqlens is None"
+            and sum(1 for stmt in node.body if is_fallback_inner(stmt)) == 1
+        ]
+        self.assertEqual(len(outer_candidates), 1, "check the wrapper's fallback ESIMD control flow")
+        outer = outer_candidates[0]
+        inner_list = [stmt for stmt in outer.body if is_fallback_inner(stmt)]
+        inner = inner_list[0]
         self.assertIsInstance(inner.test, ast.BoolOp)
         self.assertIsInstance(inner.test.op, ast.And)
         terms = [outer.test, *inner.test.values]
@@ -57,6 +67,120 @@ class SourceParityTests(unittest.TestCase):
         documented = [line.strip() for line in oracle.__doc__.splitlines()]
         for guard in guards:
             self.assertIn(guard, documented)
+
+    def test_fused_prep_fast_branch_ast_and_doc_guards(self):
+        path = Path(__file__).resolve().parents[2] / "python/cuda_a770/shims/ssm_shim.py"
+        source = path.read_text(encoding="utf-8-sig")
+        tree = ast.parse(source, filename=str(path))
+        wrappers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                    and node.name == "fused_recurrent_gated_delta_rule"]
+        self.assertEqual(len(wrappers), 1)
+        wrapper = wrappers[0]
+
+        def calls_named(attr):
+            out = []
+            for n in ast.walk(wrapper):
+                if not isinstance(n, ast.Call):
+                    continue
+                if isinstance(n.func, ast.Attribute) and n.func.attr == attr:
+                    out.append(n)
+                elif isinstance(n.func, ast.Name) and n.func.id == attr:
+                    out.append(n)
+            return out
+
+        prep_calls = calls_named("try_gdn_prep_bthd_f32")
+        torch_prep_calls = calls_named("_gdr_prep_inputs")
+        recurrent_calls = calls_named("try_gdn_recurrent_f32")
+        self.assertEqual(len(prep_calls), 1)
+        self.assertEqual(len(torch_prep_calls), 1)
+        self.assertEqual(len(recurrent_calls), 2)
+        self.assertLess(prep_calls[0].lineno, torch_prep_calls[0].lineno)
+        self.assertEqual(
+            [ast.unparse(a) for a in prep_calls[0].args],
+            ["q", "k", "v", "g", "beta", "scale", "use_qk_l2norm_in_kernel", "head_first"],
+        )
+
+        prep_ifs = [node for node in wrapper.body if isinstance(node, ast.If)
+                    and any(prep_calls[0] in ast.walk(stmt) for stmt in node.body)]
+        self.assertEqual(len(prep_ifs), 1)
+        prep_if = prep_ifs[0]
+        self.assertIsInstance(prep_if.test, ast.BoolOp)
+        self.assertIsInstance(prep_if.test.op, ast.And)
+        guards = [ast.get_source_segment(source, v) for v in prep_if.test.values]
+
+        lines = oracle.__doc__.splitlines()
+        begin = lines.index("PREP_BRANCH_GUARDS_BEGIN")
+        end = lines.index("PREP_BRANCH_GUARDS_END")
+        documented_prep = [line.strip() for line in lines[begin + 1:end] if line.strip()]
+        self.assertEqual(guards, documented_prep)
+
+        non_none_ifs = [node for node in prep_if.body if isinstance(node, ast.If)
+                        and ast.get_source_segment(source, node.test) == "prep5 is not None"]
+        self.assertEqual(len(non_none_ifs), 1)
+        nn_body_src = ast.get_source_segment(source, non_none_ifs[0])
+        self.assertIn("try_gdn_recurrent_f32(", nn_body_src)
+        self.assertIn("*prep5", nn_body_src)
+        self.assertIn("_recurrent_gdr_single(*prep5, initial_state, output_final_state)", nn_body_src)
+        returns_src = [
+            ast.get_source_segment(source, n) for n in ast.walk(non_none_ifs[0])
+            if isinstance(n, ast.Return)
+        ]
+        self.assertEqual(len(returns_src), 2)
+        for rsrc in returns_src:
+            self.assertIn("_from_head_first(", rsrc)
+
+    def test_esimd_prep_spec_manifest_and_dynamic_kill_switches(self):
+        root = Path(__file__).resolve().parents[2]
+        es_path = root / "python/cuda_a770/shims/esimd_l0.py"
+        es_src = es_path.read_text(encoding="utf-8-sig")
+        es_tree = ast.parse(es_src, filename=str(es_path))
+
+        spec_assigns = [
+            n for n in es_tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_KERNEL_SPECS" for t in n.targets)
+        ]
+        self.assertEqual(len(spec_assigns), 1)
+        spec_dict = spec_assigns[0].value
+        self.assertIsInstance(spec_dict, ast.Dict)
+        matched = [v for k, v in zip(spec_dict.keys, spec_dict.values)
+                   if isinstance(k, ast.Constant) and k.value == "gdn_prep_bthd_f32"]
+        self.assertEqual(len(matched), 1)
+        call = matched[0]
+        self.assertIsInstance(call, ast.Call)
+        self.assertEqual(len(call.args), 3)
+        self.assertEqual(ast.literal_eval(call.args[0]), "gdn_prep_bthd_f32")
+        self.assertEqual(ast.literal_eval(call.args[1]), 32)
+        sig = ast.literal_eval(call.args[2])
+        self.assertEqual(sig, "ppppppppppiiiiiiifi")
+        self.assertEqual(len(sig), 19)
+
+        prep_flag_assigns = [
+            n for n in es_tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_ESIMD_GDN_PREP_ENABLED" for t in n.targets)
+        ]
+        self.assertEqual(len(prep_flag_assigns), 1)
+        self.assertIn('os.environ.get("CUDA_A770_ESIMD_GDN_PREP", "1") != "0"', ast.get_source_segment(es_src, prep_flag_assigns[0]))
+
+        fns = [n for n in es_tree.body if isinstance(n, ast.FunctionDef) and n.name == "try_gdn_prep_bthd_f32"]
+        self.assertEqual(len(fns), 1)
+        load_names = {n.id for n in ast.walk(fns[0]) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        self.assertTrue({"_ESIMD_GDN_ENABLED", "_ESIMD_GDN_PREP_ENABLED", "_is_enabled"} <= load_names)
+        early_if = [n for n in ast.walk(fns[0]) if isinstance(n, ast.If)
+                    and isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.Or)]
+        self.assertTrue(any(
+            "_ESIMD_GDN_PREP_ENABLED" in [v.id for v in ast.walk(n.test) if isinstance(v, ast.Name)]
+            and any(isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant) and stmt.value.value is None for stmt in n.body)
+            for n in early_if
+        ))
+
+        import json
+        manifest = json.loads((root / "python/cuda_a770/kernels_dg2/manifest.json").read_text(encoding="utf-8"))
+        kernels = manifest["kernels"]
+        self.assertEqual(len(kernels), 44)
+        entry = kernels["gdn_prep_bthd_f32.zebin"]
+        self.assertEqual(entry["num_args"], 19)
+        self.assertEqual(entry["entry_name"], "_ZTS20GdnPrepBthdF32Kernel")
+        self.assertTrue((root / "python/cuda_a770/kernels_dg2/gdn_prep_bthd_f32.zebin").is_file())
 
 
 class RequestTests(unittest.TestCase):
@@ -164,7 +288,8 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(plan["fallback_reason"])
 
     def test_default_switches_preserve_current_wrapper(self):
-        # ssm_shim.py:1371 always calls _gdr_prep_inputs before the ESIMD attempt.
+        # gdn_prep_promoted_enabled=False models try_gdn_prep_bthd_f32 returning None,
+        # so the wrapper falls through to _gdr_prep_inputs before ESIMD.
         req = request()
         self.assertRoute(req, True, "torch_gdr_prep")
         self.assertEqual(req, request())
