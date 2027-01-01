@@ -6,6 +6,13 @@
 
 > **Naming note:** The project and repository have been renamed to **XLUDA** (`neverclover/xluda`). To preserve compatibility with existing builds, tests, and local deployments, internal CLI commands (`cuda-a770-*`), the Python package (`cuda_a770`), environment variables (`CUDA_A770_*`), and the default install path (`%LOCALAPPDATA%\cuda-a770`) currently retain the `cuda-a770` identifier.
 
+> **Before downloading a CUDA binary to run on A770 — Layer A vs Layer B Expectation Firewall (`2027-01-01`):**
+> - **Layer A translates PTX, not NVIDIA SASS/CUBIN.** Official Windows `torch+cu124` wheels ship `0/411` PTX fatbins (SASS-only ATen kernels): device query, cuBLAS GEMM and cuDNN conv succeed, but `torch.zeros` / `relu` / `add` / `softmax` fail with `no kernel image is available` (`torch_cu124_native` `6/10` in `--frontier`). **Do not expect `pip install torch==...+cu124` to run out of the box under Layer A.**
+> - **All PyTorch speedups reported in this repository (e.g. GDN `~45–49x`, paged decode gains, `--ai-ops` 100.0) are Layer B running on Intel `torch+xpu`** with XLUDA shims and self-written ESIMD kernels — not Layer A executing official `torch+cu124` SASS. For PyTorch on A770, install `torch+xpu` (Layer B); never rely on `torch+cu124` (Layer A).
+> - **Prebuilt Layer A binaries that work zero-config today** (verified here): official `llama.cpp` CUDA 12.4 zip (`52/52` DLLs/EXEs byte-identical to GitHub release; OpenAI-compatible server verified on A770; first cold PTX compile ~`50 s` vs `~5 s` warm start — allow initial JIT to finish), unmodified `onnxruntime-gpu==1.26.0` (`174/174` PE imports, `47/47` CUDA nodes on tested ONNX models; note some models run slower than CPU), `cupy`/`numba` JIT paths (`12/12` subtests), and non-OptiX Blender Cycles (`9/9` checks).
+> - **~0% Layer A success if mandatory:** TensorRT `.engine`/`.plan` files, SASS-only proprietary kernels, OptiX, NCCL, NVENC/NVDEC CUDA APIs, or CUDA–OpenGL/DirectX/Vulkan interop. See `ROADMAP.md` **Section 1.2** (probability audit & evidence) and **Phase 0 P0.9 (`xluda-doctor`)** for the pre-flight binary compatibility checker (prototype landing separately).
+
+
 ---
 
 ## Architecture
