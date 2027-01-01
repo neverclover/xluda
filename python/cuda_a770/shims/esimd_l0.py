@@ -129,6 +129,7 @@ _KERNEL_SPECS = {
     "rope_packed_f16": _KernelSpec("rope_packed_f16", 64, "ppppppp" + "iiiiiiiii"),
     "sdpa_decode_f16_o1_d128_s4_aligned": _KernelSpec("sdpa_decode_f16_o1_d128_s4_aligned", 128, "pppp" + "iiii" + "f"),
     "kv_append_paged_f16": _KernelSpec("kv_append_paged_f16", 64, "ppppppp" + "i" * 14),
+    "gdn_recurrent_f32": _KernelSpec("gdn_recurrent_f32", 64, "pppppppp" + "iiii"),
 }
 
 _KIND_TO_NAME = {"p": "ptr", "i": "i32", "f": "f32"}
@@ -190,6 +191,7 @@ _ESIMD_LN_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_LN_OPT", "1") != "0"
 _ESIMD_SWIGLU_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_SWIGLU_OPT", "1") != "0"
 _ESIMD_ROW_ABSMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_ROW_ABSMAX", "1") != "0"
 _ESIMD_SKINNY_GEMM_ENABLED = os.environ.get("CUDA_A770_ESIMD_SKINNY_GEMM", "1") != "0"
+_ESIMD_GDN_ENABLED = os.environ.get("CUDA_A770_ESIMD_GDN", "1") != "0"
 _ESIMD_INT8_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_INT8_GEMV", "1") != "0"
 _DECODE_FAST_PATH_MODE_RAW = os.environ.get("CUDA_A770_DECODE_FAST_PATH", "auto")
 _DECODE_REPLAY_MOD_CACHE = None
@@ -1970,5 +1972,68 @@ def try_kv_append_and_paged_decode(q_eff, k_cache, v_cache, k_new, v_new, block_
         return out, seq_after
     except Exception as e:
         _note_exception("try_kv_append_and_paged_decode", e)
+        return None
+
+def try_gdn_recurrent_f32(qh, kh, vh, gh, bh, initial_state=None, output_final_state=False):
+    """Single-launch FP32 recurrent gated delta rule (head-first tensors, K_dim/V_dim in [1, 64]).
+
+    Inputs match _recurrent_gdr_single post-prep layout:
+      qh, kh: contiguous FP32 [B, H, T, K_dim] (already scaled by caller), vh: [B, H, T, V_dim],
+      gh, bh: contiguous FP32 [B, H, T], initial_state (optional) contiguous FP32 [B, H, K_dim, V_dim].
+    Returns (out FP32 [B, H, T, V_dim], final_state FP32 [B, H, K_dim, V_dim] or None) or None on
+    guard/launch miss. Never accepts requires_grad tensors (caller keeps torch autograd path).
+    Native launch geometry: bx=64, gx=B*H. Kernel stem gdn_recurrent_f32 (sig 12 args:
+    q, k, v, g, beta, h0, out, h_final, T, K_dim, V_dim, flags).
+    """
+    try:
+        import torch
+        if not _ESIMD_GDN_ENABLED or not _is_enabled():
+            return None
+        for t in (qh, kh, vh, gh, bh):
+            if t.dtype != torch.float32 or t.device.type != "xpu" or t.requires_grad or not t.is_contiguous():
+                return None
+        if qh.ndim != 4 or kh.shape != qh.shape or vh.ndim != 4 or gh.ndim != 3 or bh.shape != gh.shape:
+            return None
+        bsz, nheads, seqlen, kdim = (int(x) for x in qh.shape)
+        vdim = int(vh.shape[-1])
+        if vh.shape != (bsz, nheads, seqlen, vdim) or gh.shape != (bsz, nheads, seqlen):
+            return None
+        if bsz < 1 or nheads < 1 or seqlen < 1 or not (1 <= kdim <= 64) or not (1 <= vdim <= 64):
+            return None
+        dev = qh.device
+        if kh.device != dev or vh.device != dev or gh.device != dev or bh.device != dev:
+            return None
+
+        load_h0 = initial_state is not None
+        if load_h0:
+            if initial_state.dtype != torch.float32 or initial_state.device != dev or initial_state.requires_grad:
+                return None
+            if tuple(initial_state.shape) != (bsz, nheads, kdim, vdim) or not initial_state.is_contiguous():
+                return None
+        store_hf = bool(output_final_state)
+
+        out = torch.empty((bsz, nheads, seqlen, vdim), dtype=torch.float32, device=dev)
+        h_final = torch.empty((bsz, nheads, kdim, vdim), dtype=torch.float32, device=dev) if store_hf else out
+        h0_t = initial_state if load_h0 else qh
+        flags = (1 if load_h0 else 0) | (2 if store_hf else 0)
+
+        vals = (
+            int(qh.data_ptr()), int(kh.data_ptr()), int(vh.data_ptr()),
+            int(gh.data_ptr()), int(bh.data_ptr()), int(h0_t.data_ptr()),
+            int(out.data_ptr()), int(h_final.data_ptr()),
+            int(seqlen), int(kdim), int(vdim), int(flags),
+        )
+        sig = _KERNEL_SPECS["gdn_recurrent_f32"].sig
+        if len(vals) != len(sig) or len(sig) != 12:
+            return None
+        if (vals[0] | vals[1] | vals[2] | vals[6]) & 3:
+            return None
+        gx = int(bsz) * int(nheads)
+        ok = _launch("gdn_recurrent_f32", gx, vals, vals[0], torch)
+        if not ok:
+            return None
+        return out, (h_final if store_hf else None)
+    except Exception as e:
+        _note_exception("try_gdn_recurrent_f32", e)
         return None
 

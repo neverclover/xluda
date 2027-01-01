@@ -1,4 +1,4 @@
-"""Production tests for 4 promoted wave32 ESIMD kernels (42 stems total).
+"""Production tests for 4 promoted wave32 ESIMD kernels (corpus total now 43 stems).
 
 Covers swiglu_bf16_opt, row_absmax_f16_opt, gemm_skinny_f16_opt, int8_dot_gemv_i32_opt
 through esimd_l0 try_* wrappers, FastDispatch.swiglu and torch.ops.xluda.swiglu (both
@@ -178,7 +178,7 @@ class Wave32OptProdTests(unittest.TestCase):
 
     def test_01_specs_manifest_sha_42(self):
         es = self.es
-        self.assertEqual(len(es._KERNEL_SPECS), 42)
+        self.assertEqual(len(es._KERNEL_SPECS), 43)
         exp = {
             S_SWIGLU: (32, "ppii", 4),
             S_ABSMAX: (32, "ppii", 4),
@@ -190,7 +190,7 @@ class Wave32OptProdTests(unittest.TestCase):
             self.assertEqual((sp.stem, sp.bx, sp.sig), (stem, bx, sig))
         mf = json.loads((KERNEL_DIR / "manifest.json").read_text(encoding="utf-8"))
         files = sorted(p.stem for p in KERNEL_DIR.glob("*.zebin"))
-        self.assertEqual(len(files), 42)
+        self.assertEqual(len(files), 43)
         self.assertEqual(sorted(k[:-6] for k in mf["kernels"]), files)
         self.assertEqual(sorted(es._KERNEL_SPECS), files)
         for fname, info in mf["kernels"].items():
@@ -203,7 +203,7 @@ class Wave32OptProdTests(unittest.TestCase):
         audit = _load("_w32p_audit", ROOT / "scripts/audit_esimd_manifest.py")
         rep = audit.audit_kernel_dir(KERNEL_DIR, SHIMS / "esimd_l0.py")
         self.assertTrue(rep["ok"], rep["issues"])
-        self.assertEqual((rep["zebin_count"], rep["manifest_count"], rep["registered_count"], rep["unregistered_count"]), (42, 42, 42, 0))
+        self.assertEqual((rep["zebin_count"], rep["manifest_count"], rep["registered_count"], rep["unregistered_count"]), (43, 43, 43, 0))
         self.assertEqual(rep["issues"], {k: [] for k in rep["issues"]})
 
     def test_03_pure_envelopes_and_grid(self):

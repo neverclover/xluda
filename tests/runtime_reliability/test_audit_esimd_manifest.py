@@ -41,9 +41,9 @@ class RepositoryManifestTests(unittest.TestCase):
         stems = {p.stem for p in KERNEL_DIR.glob("*.zebin") if p.is_file()}
         self.assertEqual(report["zebin_count"], len(stems))
         self.assertEqual(report["manifest_count"], len(stems))
-        self.assertEqual(report["zebin_count"], 42)
-        self.assertEqual(report["manifest_count"], 42)
-        self.assertEqual(report["registered_count"], 42)
+        self.assertEqual(report["zebin_count"], 43)
+        self.assertEqual(report["manifest_count"], 43)
+        self.assertEqual(report["registered_count"], 43)
         self.assertEqual(report["unregistered_count"], 0)
         registered = report["registered_stems"]
         self.assertIn("kv_append_paged_f16", registered)
@@ -59,7 +59,7 @@ class RepositoryManifestTests(unittest.TestCase):
         self.assertIn("int8_dot_gemv_i32_opt", registered)
         self.assertIn("softmax_bf16_sm", registered)
         self.assertEqual(registered, sorted(set(registered)))
-        self.assertEqual(len(registered), 42)
+        self.assertEqual(len(registered), 43)
         self.assertEqual(report["unregistered_stems"], [])
         self.assertEqual(report["registered_without_zebin"], [])
 

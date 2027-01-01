@@ -1373,6 +1373,24 @@ def fused_recurrent_gated_delta_rule(
     )
 
     if cu_seqlens is None:
+        if (
+            qh.device.type == "xpu"
+            and 1 <= int(qh.shape[-1]) <= 64
+            and 1 <= int(vh.shape[-1]) <= 64
+            and not any(t.requires_grad for t in (q, k, v, g, beta, qh, kh, vh, gh, bh))
+            and (initial_state is None or not initial_state.requires_grad)
+        ):
+            try:
+                from . import esimd_l0 as _esimd_l0
+                init_prep = initial_state.to(device=qh.device, dtype=torch.float32).contiguous() if initial_state is not None else None
+                esim_pair = _esimd_l0.try_gdn_recurrent_f32(
+                    qh.contiguous(), kh.contiguous(), vh.contiguous(), gh.contiguous(), bh.contiguous(),
+                    initial_state=init_prep, output_final_state=output_final_state,
+                )
+            except Exception:
+                esim_pair = None
+            if esim_pair is not None:
+                return _from_head_first(esim_pair[0].to(orig_dtype), head_first), esim_pair[1]
         out, fs = _recurrent_gdr_single(qh, kh, vh, gh, bh, initial_state, output_final_state)
         return _from_head_first(out.to(orig_dtype), head_first), fs
 
