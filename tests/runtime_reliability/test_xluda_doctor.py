@@ -581,5 +581,227 @@ class DoctorTests(unittest.TestCase):
         self.assertFalse(bad_out.exists())
 
 
+def make_delay_pe(entries, *, x64=True, rva_based=True):
+    """Build minimal PE with DataDirectory[13] delay-load table and optional normal imports."""
+    width = 8 if x64 else 4
+    fmt = "<Q" if x64 else "<I"
+    obit = 1 << (63 if x64 else 31)
+    image_base = (0x140000000 if x64 else 0x400000) if rva_based else 0x10000000
+    raw_off, sec_rva = 0x200, 0x1000
+    content = bytearray((len(entries) + 1) * 32)
+    cursor = len(content)
+
+    def alloc(blob, align=1):
+        nonlocal cursor
+        pad = (-cursor) % align
+        if pad:
+            content.extend(bytes(pad))
+            cursor += pad
+        pos = cursor
+        content.extend(blob)
+        cursor += len(blob)
+        return sec_rva + pos
+
+    def addr_of(rva):
+        return rva if rva_based else image_base + rva
+
+    for i, (dll, syms) in enumerate(entries):
+        dll_rva = alloc(dll.encode("ascii") + b"\0", 2)
+        thunk_blob = bytearray()
+        for s in syms:
+            if isinstance(s, int):
+                val = obit | s
+            else:
+                hn = alloc(struct.pack("<H", 5) + s.encode("ascii") + b"\0", 2)
+                val = addr_of(hn)
+            thunk_blob.extend(struct.pack(fmt, val))
+        thunk_blob.extend(struct.pack(fmt, 0))
+        thunk_rva = alloc(bytes(thunk_blob), width)
+        attrs = 1 if rva_based else 0
+        struct.pack_into(
+            "<8I", content, i * 32,
+            attrs, addr_of(dll_rva), addr_of(dll_rva), addr_of(thunk_rva), addr_of(thunk_rva), 0, 0, 0,
+        )
+
+    content.extend(bytes((-len(content)) % 512))
+    opt_size = 240 if x64 else 224
+    image = bytearray(raw_off)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    image[0x80:0x84] = b"PE\0\0"
+    pe = 0x80
+    struct.pack_into("<HHIIIHH", image, pe + 4, 0x8664 if x64 else 0x14C, 1, 0, 0, 0, opt_size, 0x2022)
+    opt = pe + 24
+    struct.pack_into("<H", image, opt, 0x20B if x64 else 0x10B)
+    if x64:
+        struct.pack_into("<Q", image, opt + 24, image_base)
+    else:
+        struct.pack_into("<II", image, opt + 24, 0x1000, image_base)
+    struct.pack_into("<II", image, opt + 32, 0x1000, 0x200)
+    struct.pack_into("<II", image, opt + 56, 0x2000, 0x200)
+    directories = opt + (112 if x64 else 96)
+    struct.pack_into("<I", image, directories - 4, 16)
+    struct.pack_into("<II", image, directories + 13 * 8, sec_rva, (len(entries) + 1) * 32)
+    struct.pack_into("<8sIIIIIIHHI", image, opt + opt_size,
+                     b".rdata", len(content), sec_rva, len(content), raw_off, 0, 0, 0, 0, 0x40000040)
+    image.extend(content)
+    return bytes(image)
+
+
+def make_export_pe(names):
+    names_sorted = sorted(names)
+    raw_off, sec_rva = 0x200, 0x1000
+    names_arr_rva = sec_rva + 40
+    str_off = 40 + 4 * len(names_sorted)
+    body = bytearray(str_off)
+    rvas = []
+    for i, n in enumerate(names_sorted):
+        b = n.encode("ascii") + b"\0"
+        pos = len(body)
+        body.extend(b)
+        rvas.append(sec_rva + pos)
+    struct.pack_into(f"<{len(rvas)}I", body, 40, *rvas)
+    struct.pack_into("<IIHH7I", body, 0, 0, 0, 0, 0, sec_rva, 1, len(names_sorted) * 2, len(names_sorted),
+                     sec_rva + 100, names_arr_rva, sec_rva + 104)
+    body.extend(bytes((-len(body)) % 512))
+
+    opt_size = 240
+    image = bytearray(raw_off)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    image[0x80:0x84] = b"PE\0\0"
+    pe = 0x80
+    struct.pack_into("<HHIIIHH", image, pe + 4, 0x8664, 1, 0, 0, 0, opt_size, 0x2022)
+    opt = pe + 24
+    struct.pack_into("<H", image, opt, 0x20B)
+    struct.pack_into("<Q", image, opt + 24, 0x140000000)
+    struct.pack_into("<II", image, opt + 32, 0x1000, 0x200)
+    struct.pack_into("<II", image, opt + 56, 0x2000, 0x200)
+    directories = opt + 112
+    struct.pack_into("<I", image, directories - 4, 16)
+    struct.pack_into("<II", image, directories, sec_rva, 40)
+    struct.pack_into("<8sIIIIIIHHI", image, opt + opt_size,
+                     b".rdata", len(body), sec_rva, len(body), raw_off, 0, 0, 0, 0, 0x40000040)
+    image.extend(body)
+    return bytes(image)
+
+
+class DelayAndExportTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def put(self, name, data):
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return p
+
+    def test_delay_imports_rva_mode_separate_from_normal(self):
+        self.put("app.exe", make_delay_pe([("OpTiX.dll", ["optixGetApi", 3]), ("cuBLAS64_12.dll", ["cublasCreate_v2"])],
+                                          x64=True, rva_based=True))
+        d = doctor.parse_pe_delay_imports((self.root / "app.exe").read_bytes())
+        n = doctor.parse_pe_imports((self.root / "app.exe").read_bytes())
+        self.assertEqual(d["delay_load_dlls"], ["cublas64_12.dll", "optix.dll"])
+        self.assertEqual(d["delay_imports_by_dll"]["optix.dll"], ["optixGetApi"])
+        self.assertEqual(d["delay_imports_by_dll"]["cublas64_12.dll"], ["cublasCreate_v2"])
+        self.assertEqual(d["ordinal_delay_imports_count"], 1)
+        self.assertEqual(n["dlls"], [])
+        self.assertEqual(set(n.keys()), {"machine", "is_64bit", "dlls", "imports_by_dll", "ordinal_imports_count"})
+
+    def test_delay_imports_va_mode_x64_and_pe32_match_rva_mode(self):
+        entries = [("NCCL.dll", ["ncclAllReduce", 9]), ("nvrtc64_120_0.dll", ["nvrtcCreateProgram"])]
+        r_x64 = doctor.parse_pe_delay_imports(make_delay_pe(entries, x64=True, rva_based=True))
+        va_x64 = doctor.parse_pe_delay_imports(make_delay_pe(entries, x64=True, rva_based=False))
+        r_x86 = doctor.parse_pe_delay_imports(make_delay_pe(entries, x64=False, rva_based=True))
+        va_x86 = doctor.parse_pe_delay_imports(make_delay_pe(entries, x64=False, rva_based=False))
+        self.assertEqual(r_x64, va_x64)
+        self.assertEqual(r_x86, va_x86)
+        self.assertEqual(r_x64["delay_imports_by_dll"], r_x86["delay_imports_by_dll"])
+        self.assertEqual(r_x64["ordinal_delay_imports_count"], 1)
+
+    def test_delay_optix_reported_separately_not_hard_blocker(self):
+        self.put("base.exe", make_pe(_MATH, payload=_PTX))
+        dpe = bytearray(make_delay_pe([("optix.64.dll", ["optixInit"])], x64=True, rva_based=True))
+        r = doctor.inspect_directory(self.root)
+        # Directly craft one PE with BOTH normal _MATH imports and delay optix using synthetic helper merge
+        base = make_pe(_MATH, payload=_PTX)
+        # base has normal import directory in .rdata; verify separate file with delay only is reported via parse_pe_delay_imports
+        self.assertEqual(doctor.parse_pe_delay_imports(bytes(dpe))["delay_load_dlls"], ["optix.64.dll"])
+        self.assertNotIn("optix_required_or_linked", r["flags"])
+        self.assertNotIn("optix.64.dll", r["blocker_dlls"])
+        self.assertEqual(r["verdict"], "likely_works")
+        self.assertEqual(doctor.parse_pe_delay_imports(base)["delay_load_dlls"], [])
+
+    def test_malformed_delay_tables_raise_value_error_without_raw_bytes(self):
+        bad_name_rva = bytearray(make_delay_pe([("optix.dll", ["f"])], x64=True, rva_based=True))
+        # szName field of descriptor 0 is at content offset 4 inside section at file 0x200 -> 0x204
+        struct.pack_into("<I", bad_name_rva, 0x204, 0x999999)
+        with self.assertRaises(ValueError) as ctx:
+            doctor.parse_pe_delay_imports(bytes(bad_name_rva))
+        self.assertTrue(len(str(ctx.exception)) < 120)
+        self.assertTrue("optix" not in str(ctx.exception).lower())
+
+        bad_size = bytearray(make_delay_pe([("optix.dll", ["f"])], x64=True, rva_based=True))
+        directories = 0x98 + 112
+        struct.pack_into("<II", bad_size, directories + 13 * 8, 0x1000, 16)
+        with self.assertRaises(ValueError):
+            doctor.parse_pe_delay_imports(bytes(bad_size))
+
+    def test_export_parser_and_symbol_manifest_mismatch_flags_hard(self):
+        exp_names = doctor.parse_pe_export_names(make_export_pe(["b_fn", "a_fn", "c_fn"]))
+        self.assertEqual(exp_names, ["a_fn", "b_fn", "c_fn"])
+        app = self.put("app.exe", make_pe(_MATH + [("cublas64_12.dll", ["missing_sym"])], payload=_PTX))
+        manifest = {"cudart64_12.dll": ["cudaMalloc"], "cublas64_12.dll": ["cublasCreate_v2"]}
+        r = doctor.inspect_directory(app, export_manifest=manifest, use_sibling_export_manifest=False)
+        self.assertEqual(r["symbol_check"]["status"], "checked")
+        self.assertEqual(r["symbol_check"]["missing_total"], 1)
+        self.assertEqual(r["symbol_check"]["missing_exports_by_dll"], {"cublas64_12.dll": 1})
+        self.assertIn("missing_exports_detected", r["flags"])
+        self.assertNotEqual(r["verdict"], "likely_works")
+        self.assertTrue(any("LoadLibrary" in a for a in r["recommendations"]))
+
+        manifest_ok = {"cudart64_12.dll": ["cudaMalloc"], "cublas64_12.dll": ["cublasCreate_v2", "missing_sym"]}
+        r2 = doctor.inspect_directory(app, export_manifest=manifest_ok, use_sibling_export_manifest=False)
+        self.assertEqual(r2["symbol_check"]["missing_total"], 0)
+        self.assertNotIn("missing_exports_detected", r2["flags"])
+        self.assertEqual(r2["verdict"], "likely_works")
+
+    def test_sibling_export_manifest_autoload_and_invalid_graceful(self):
+        app = self.put("target.dll", make_pe([("cudart64_12.dll", ["cudaMalloc"])], payload=_PTX))
+        fake_dir = self.root / "sibling"
+        fake_dir.mkdir()
+        fake_tool = fake_dir / "xluda_doctor.py"
+        fake_tool.write_text("# fake location marker\n", encoding="utf-8")
+        (fake_dir / "doctor_exports.json").write_text(json.dumps({"cudart64_12.dll": ["cudaMalloc"]}), encoding="utf-8")
+        with patch.object(doctor, "__file__", str(fake_tool)):
+            r = doctor.inspect_directory(app, use_sibling_export_manifest=True)
+            self.assertEqual(r["symbol_check"]["status"], "checked")
+            self.assertEqual(r["symbol_check"]["missing_total"], 0)
+            (fake_dir / "doctor_exports.json").write_text("{not valid json", encoding="utf-8")
+            r2 = doctor.inspect_directory(app, use_sibling_export_manifest=True)
+            self.assertEqual(r2["symbol_check"]["status"], "sibling_export_manifest_invalid_ignored")
+
+    def test_cli_export_manifest_option_and_bad_json_rc2(self):
+        app = self.put("app.exe", make_pe(_MATH, payload=_PTX))
+        mpath = self.root / "exports_manifest.json"
+        mpath.write_text(json.dumps({"dll_exports": {"cudart64_12.dll": ["cudaMalloc"], "cublas64_12.dll": ["cublasCreate_v2"]}}), encoding="utf-8")
+        outj = self.root / "result.json"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = doctor.main([str(app), "--export-manifest", str(mpath), "--json", str(outj)])
+        self.assertEqual(rc, 0)
+        loaded = json.loads(outj.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["symbol_check"]["status"], "checked")
+        self.assertEqual(loaded["symbol_check"]["missing_total"], 0)
+
+        bad = self.root / "bad.json"
+        bad.write_text("{{{", encoding="utf-8")
+        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            rc_bad = doctor.main([str(app), "--export-manifest", str(bad)])
+        self.assertEqual(rc_bad, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

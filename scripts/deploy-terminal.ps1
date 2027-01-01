@@ -22,7 +22,10 @@ param(
     [string]$HfHome = $(if ($env:HF_HOME) { $env:HF_HOME } else { Join-Path $env:LOCALAPPDATA "cuda-a770\hf_cache" }),
     [string]$OneApiRoot = "C:\Program Files (x86)\Intel\oneAPI",
     [string]$RepoRoot = "",
-    [string]$TestbedRoot = $env:CUDA_A770_TESTBED
+    [string]$TestbedRoot = $env:CUDA_A770_TESTBED,
+    [switch]$VerifyReleaseManifest,
+    [string]$ReleaseManifestPath = "",
+    [switch]$NoUserEnvChanges
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,6 +103,26 @@ if (-not (Test-Path $SourceBinDir)) {
     throw "Source bin directory not found: $SourceBinDir"
 }
 
+if ($VerifyReleaseManifest) {
+    $guardScript = Join-Path $scriptDir "release_manifest_guard.ps1"
+    if (-not (Test-Path -LiteralPath $guardScript -PathType Leaf)) {
+        throw "release_manifest_guard.ps1 not found next to deploy-terminal.ps1: $guardScript"
+    }
+    if ($ReleaseManifestPath) {
+        $guardManifestDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($ReleaseManifestPath))
+    } elseif ([System.IO.Path]::GetFileName($SourceBinDir) -ieq 'bin') {
+        $guardManifestDir = Split-Path -Parent $SourceBinDir
+    } else {
+        $guardManifestDir = $SourceBinDir
+    }
+    $guardOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardScript -BundleDir $guardManifestDir
+    $guardRc = $LASTEXITCODE
+    foreach ($line in $guardOut) { Write-Host "[deploy][manifest] $line" }
+    if ($guardRc -ne 0) {
+        throw "Release manifest verification failed (rc=$guardRc) for bundle $guardManifestDir. Refusing to write to $InstallRoot."
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
 
@@ -121,6 +144,47 @@ foreach ($f in $optionalRuntimeFiles) {
     }
 }
 Write-Host "[deploy] Copied $copiedCount runtime binaries to $binDir" -ForegroundColor Cyan
+
+$extraRedistCount = 0
+foreach ($dll in Get-ChildItem -LiteralPath $SourceBinDir -Filter *.dll -File) {
+    $n = $dll.Name
+    if (($runtimeFiles -contains $n) -or ($optionalRuntimeFiles -contains $n) -or ($n -like 'test_*')) { continue }
+    Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $binDir $n) -Force
+    $extraRedistCount++
+}
+if ($extraRedistCount -gt 0) {
+    Write-Host "[deploy] Copied $extraRedistCount bundled extra/redist DLLs to $binDir" -ForegroundColor Cyan
+}
+
+$bundleRootForTools = Split-Path -Parent $SourceBinDir
+$doctorBundleDir = Join-Path $bundleRootForTools "tools"
+if (Test-Path -LiteralPath (Join-Path $doctorBundleDir "xluda_doctor.py") -PathType Leaf) {
+    $doctorDestDir = Join-Path $InstallRoot "tools"
+    New-Item -ItemType Directory -Force -Path $doctorDestDir | Out-Null
+    foreach ($df in @("xluda_doctor.py", "xluda-doctor.cmd", "doctor_exports.json")) {
+        $ds = Join-Path $doctorBundleDir $df
+        if (Test-Path -LiteralPath $ds -PathType Leaf) {
+            Copy-Item -LiteralPath $ds -Destination (Join-Path $doctorDestDir $df) -Force
+        }
+    }
+    $noticeSrc = Join-Path $bundleRootForTools "COMPATIBILITY_BOUNDARIES.md"
+    if (Test-Path -LiteralPath $noticeSrc -PathType Leaf) {
+        Copy-Item -LiteralPath $noticeSrc -Destination (Join-Path $InstallRoot "COMPATIBILITY_BOUNDARIES.md") -Force
+    }
+    Write-Host "[deploy] Installed bundled xluda-doctor and boundary notice into $InstallRoot" -ForegroundColor Cyan
+}
+
+$bundleRootForLic = Split-Path -Parent $SourceBinDir
+$licBundleDir = Join-Path $bundleRootForLic "licenses"
+if (Test-Path -LiteralPath $licBundleDir -PathType Container) {
+    $licDest = Join-Path $InstallRoot "licenses"
+    New-Item -ItemType Directory -Force -Path $licDest | Out-Null
+    Copy-Item -Path (Join-Path $licBundleDir "*") -Destination $licDest -Recurse -Force
+}
+$rmanBundle = Join-Path $bundleRootForLic "redist_manifest.json"
+if (Test-Path -LiteralPath $rmanBundle -PathType Leaf) {
+    Copy-Item -LiteralPath $rmanBundle -Destination (Join-Path $InstallRoot "redist_manifest.json") -Force
+}
 
 # 1b. Mirror suite sources into InstallRoot so cuda-a770-test works even if source checkout moves
 foreach ($sub in @("tests", "python", "include")) {
@@ -160,6 +224,7 @@ Get-ChildItem -Path $cliDir -Filter "*.dll" -ErrorAction SilentlyContinue | Remo
 
 # Prepare paths
 $venvScripts = Split-Path -Parent $VenvPython
+if ([string]::IsNullOrWhiteSpace($venvScripts)) { $venvScripts = $binDir }
 $oneApiSubdirs = @(
     "compiler\latest\bin",
     "umf\latest\bin",
@@ -209,6 +274,7 @@ set "PYTHONUTF8=1"
 if not defined HF_HOME set "HF_HOME=$HfHome"
 if defined PYTHONPATH (set "PYTHONPATH=$InstallRoot\python;%PYTHONPATH%") else (set "PYTHONPATH=$InstallRoot\python")
 set "PATH=$binDir;%PATH%;$oneApiPathTail"
+if exist "$binDir\ocloc64.dll" set "OCLOC_PATH=$binDir\ocloc64.dll"
 "$VenvPython" -X utf8 %*
 exit /b %ERRORLEVEL%
 "@
@@ -225,6 +291,7 @@ set "UR_L0_USE_IMMEDIATE_COMMANDLISTS=1"
 set "PYTHONUTF8=1"
 if not defined HF_HOME set "HF_HOME=$HfHome"
 set "PATH=$venvScripts;$binDir;%PATH%;$oneApiPathTail"
+if exist "$binDir\ocloc64.dll" set "OCLOC_PATH=$binDir\ocloc64.dll"
 prompt [cuda-a770] `$P`$G
 echo [cuda-a770] Interactive shell active (Intel Arc A770).
 echo   BinDir  : $binDir
@@ -283,7 +350,8 @@ $oneApiArrayLiteral
     'ZES_ENABLE_SYSMAN',
     'UR_L0_USE_IMMEDIATE_COMMANDLISTS',
     'PYTHONUTF8',
-    'HF_HOME'
+    'HF_HOME',
+    'OCLOC_PATH'
 )
 
 function global:cuda-a770-on {
@@ -337,6 +405,10 @@ function global:cuda-a770-on {
     `$env:PYTHONUTF8 = '1'
     if (-not `$env:HF_HOME) {
         `$env:HF_HOME = `$script:_CUDA_A770_HF_HOME
+    }
+    `$bundledOcloc = Join-Path `$script:_CUDA_A770_BIN 'ocloc64.dll'
+    if (Test-Path -LiteralPath `$bundledOcloc -PathType Leaf) {
+        `$env:OCLOC_PATH = `$bundledOcloc
     }
 
     if (`$SpoofName)  { `$env:CUDA_A770_SPOOF_NAME = `$SpoofName }
@@ -498,6 +570,7 @@ if (Test-Path $uninstallSource) {
     Write-Warning "Uninstall script not found at $uninstallSource"
 }
 
+if (-not $NoUserEnvChanges) {
 # 5. Update User PATH idempotently (ONLY cliDir, NEVER binDir)
 $normCli = $cliDir.TrimEnd('\')
 $normBin = $binDir.TrimEnd('\')
@@ -594,5 +667,7 @@ foreach ($prof in $targetProfiles) {
     [System.IO.File]::WriteAllText($prof, $updated, $utf8NoBom)
     Write-Host "[deploy] Updated PowerShell profile: $prof" -ForegroundColor Cyan
 }
+
+} # end if (-not $NoUserEnvChanges)
 
 Write-Host "[deploy] DONE. Open a new terminal and run: nvidia-smi" -ForegroundColor Green

@@ -28,14 +28,95 @@ _ATEN_MODULES = {"torch_cuda.dll", "libtorch_cuda.dll"}
 _XLUDA_MODULES = {"cuda_a770_core.dll", "cuda_a770_ptx.dll"}
 
 
-def parse_pe_imports(data: bytes) -> dict:
-    """Return normal PE imports, merging duplicate DLLs case-insensitively.
+_NORMAL_PE_KEYS = ("machine", "is_64bit", "dlls", "imports_by_dll", "ordinal_imports_count")
+_DELAY_PE_KEYS = ("delay_load_dlls", "delay_imports_by_dll", "ordinal_delay_imports_count")
 
-    Names retain symbol case. Ordinals are counted separately. Unsupported
-    layouts, malformed tables and truncated structures raise ValueError.
+
+def parse_pe_imports(data: bytes) -> dict:
+    """Return normal PE imports with the original five-key contract unchanged.
+
+    Use parse_pe_delay_imports for DataDirectory[13] delay imports, or
+    inspect_directory for merged diagnostics. Names retain symbol case and
+    duplicate DLLs merge case-insensitively. Malformed or truncated tables
+    raise ValueError.
     """
     imports, _ = _parse_pe(data, len(data))
-    return imports
+    return {k: imports[k] for k in _NORMAL_PE_KEYS}
+
+
+def parse_pe_delay_imports(data: bytes) -> dict:
+    """Return DataDirectory[13] delay-load imports (RVA- and VA-based tables).
+
+    Keys: delay_load_dlls (sorted lower-case DLL names), delay_imports_by_dll
+    (lower-case DLL -> sorted symbol names), ordinal_delay_imports_count.
+    """
+    imports, _ = _parse_pe(data, len(data))
+    return {k: imports[k] for k in _DELAY_PE_KEYS}
+
+
+def parse_pe_export_names(data: bytes) -> list[str]:
+    """Return sorted unique by-name export symbols from a PE image in bytes."""
+    def unpack(fmt, pos):
+        if pos < 0 or pos + struct.calcsize(fmt) > len(data):
+            raise ValueError("Truncated PE export structure")
+        return struct.unpack_from(fmt, data, pos)
+
+    if data[:2] != b"MZ":
+        raise ValueError("Missing DOS signature")
+    pe, = unpack("<I", 0x3C)
+    if pe < 64 or data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("Invalid PE signature or offset")
+    _, count, opt_size = unpack("<HH12xH2x", pe + 4)
+    opt = pe + 24
+    magic, = unpack("<H", opt)
+    is_64 = magic == 0x20B
+    directories = 112 if is_64 else 96
+    table = opt + opt_size
+    if not 1 <= count <= 96 or opt_size < directories or table + count * 40 > len(data):
+        raise ValueError("Invalid PE header size")
+    num_dirs, = unpack("<I", opt + directories - 4)
+    if num_dirs < 1 or directories + num_dirs * 8 > opt_size:
+        return []
+    exp_rva, exp_size = unpack("<II", opt + directories)
+
+    sections = []
+    for i in range(count):
+        base, size, raw = unpack("<III", table + i * 40 + 12)
+        if size:
+            if raw + size > len(data):
+                raise ValueError("Invalid PE section bounds")
+            sections.append((base, base + size, raw))
+
+    def off(rva, width):
+        for base, end, raw in sections:
+            if base <= rva and rva + width <= end:
+                pos = raw + rva - base
+                if pos + width <= len(data):
+                    return pos
+        raise ValueError("Invalid export RVA")
+
+    if not exp_rva or exp_size < 40:
+        return []
+    epos = off(exp_rva, 40)
+    vals = struct.unpack_from("<IIHH7I", data, epos)
+    nnames, addr_names = vals[7], vals[9]
+    if nnames == 0:
+        return []
+    if not (0 < nnames <= 200000):
+        raise ValueError("Invalid export name count")
+    apos = off(addr_names, nnames * 4)
+    names = set()
+    for i in range(nnames):
+        nrva, = unpack("<I", apos + i * 4)
+        spos = off(nrva, 1)
+        stop = data.find(b"\0", spos, min(len(data), spos + 513))
+        if stop <= spos:
+            raise ValueError("Invalid or unterminated export name")
+        raw = data[spos:stop]
+        if not raw.isascii() or not raw.decode("ascii").isprintable():
+            raise ValueError("Invalid export name characters")
+        names.add(raw.decode("ascii"))
+    return sorted(names)
 
 
 def _parse_pe(data: bytes | mmap.mmap, file_size: int) -> tuple[dict, bool]:
@@ -151,13 +232,70 @@ def _parse_pe(data: bytes | mmap.mmap, file_size: int) -> tuple[dict, bool]:
                     symbols.add(name(value, hint=2))
         else:
             raise ValueError("Unterminated PE import directory")
+    delay_by_dll = {}
+    delay_ordinal_count = 0
+    delay_total_thunks = 0
+    delay_thunks_by_dll = {}
+    delay_rva, delay_size = directory(13)
+    delayed_present = bool(delay_rva or delay_size)
+    if delayed_present:
+        if not delay_rva or delay_size < 32:
+            raise ValueError("Invalid PE delay import directory")
+        image_base = unpack("<Q", opt + 24)[0] if is_64 else unpack("<I", opt + 28)[0]
+        dstart, _ = span(delay_rva, 32)
+
+        def to_rva(v):
+            if attrs & 1:
+                return v
+            if not image_base or v < image_base:
+                raise ValueError("Invalid VA-based delay import address")
+            return v - image_base
+
+        for i in range(min(delay_size // 32, 4097)):
+            dpos = dstart + 32 * i
+            desc = unpack("<8I", dpos)
+            if not any(desc):
+                break
+            if i == 4096:
+                raise ValueError("Excessive PE delay import descriptors")
+            attrs, name_f, _, iat_f, int_f, _, _, _ = desc
+            dll_rva = to_rva(name_f)
+            lookup_rva = to_rva(int_f or iat_f)
+            if not dll_rva or not lookup_rva:
+                raise ValueError("Invalid PE delay import descriptor fields")
+            dll = name(dll_rva).lower()
+            syms = delay_by_dll.setdefault(dll, set())
+            thunks, tend = span(lookup_rva, width)
+            for j in range(20001):
+                pos = thunks + j * width
+                if pos + width > tend:
+                    raise ValueError("Truncated PE delay thunk table")
+                value, = unpack(fmt, pos)
+                if not value:
+                    break
+                delay_total_thunks += 1
+                delay_thunks_by_dll[dll] = delay_thunks_by_dll.get(dll, 0) + 1
+                if delay_thunks_by_dll[dll] > 20000 or delay_total_thunks > 65536:
+                    raise ValueError("Excessive PE delay imports")
+                if value & ordinal_bit:
+                    delay_ordinal_count += 1
+                else:
+                    syms.add(name(to_rva(value), hint=2))
+            else:
+                raise ValueError("Unterminated PE delay thunk table")
+        else:
+            raise ValueError("Unterminated PE delay import directory")
+
     return {
         "machine": machine,
         "is_64bit": is_64,
         "dlls": sorted(by_dll),
         "imports_by_dll": {key: sorted(by_dll[key]) for key in sorted(by_dll)},
         "ordinal_imports_count": ordinal_count,
-    }, any(directory(13))
+        "delay_load_dlls": sorted(delay_by_dll),
+        "delay_imports_by_dll": {key: sorted(delay_by_dll[key]) for key in sorted(delay_by_dll)},
+        "ordinal_delay_imports_count": delay_ordinal_count,
+    }, delayed_present
 
 
 # Only fixed labels can leave this byte scanner. A fatbin or an ELF alone
@@ -235,6 +373,44 @@ def _classify_imports(pe, covered, blockers, tensorrt, flags):
             flags.add("tensorrt_engine_risk")
 
 
+def _normalize_export_manifest(raw) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        raise ValueError("Export manifest must be a JSON object")
+    data = raw.get("dll_exports", raw)
+    if not isinstance(data, dict):
+        raise ValueError("Export manifest dll_exports must be an object")
+    out = {}
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+            raise ValueError("Invalid export manifest entry types")
+        out[k.lower()] = sorted(set(v))
+    return out
+
+
+def _diff_imports_against_exports(imports_by_dll, manifest_exports):
+    checked, not_in_manifest, missing_counts, samples = [], [], {}, {}
+    delay_missing_counts = {}
+    for dll in sorted(imports_by_dll):
+        syms = set(imports_by_dll[dll])
+        if dll not in manifest_exports:
+            not_in_manifest.append(dll)
+            continue
+        checked.append(dll)
+        avail = set(manifest_exports[dll])
+        missing = sorted(s for s in syms if s not in avail)
+        if missing:
+            missing_counts[dll] = len(missing)
+            samples[dll] = [m[:120] for m in missing[:5]]
+    return {
+        "checked_dlls": checked,
+        "dlls_not_in_manifest": sorted(not_in_manifest),
+        "missing_exports_by_dll": missing_counts,
+        "missing_export_samples": samples,
+        "missing_total": sum(missing_counts.values()),
+        "note": "PE export-name presence only; does not prove semantic implementation or ordinal bindings.",
+    }
+
+
 def _candidates(target, errors):
     if target.is_file():
         yield target, target.name
@@ -256,7 +432,9 @@ def _candidates(target, errors):
 
 def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _MAX_FILE,
                       max_total_bytes: int = _MAX_TOTAL, max_files: int = 4096,
-                      chunk_size: int = _CHUNK) -> dict:
+                      chunk_size: int = _CHUNK, export_manifest: dict | None = None,
+                      export_manifest_path: str | os.PathLike | None = None,
+                      use_sibling_export_manifest: bool = True) -> dict:
     """Scan regular .exe/.dll/.pyd/.ptx files in deterministic order, without loading them.
 
     Default per-file budget is 1 GiB so official large CUDA modules such as
@@ -264,8 +442,11 @@ def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _M
     .engine or .plan are recorded by filename only (never opened or read).
 
     Budgets count distinct prefix bytes and eligible files. PE metadata reads
-    use the same bounded prefix as the marker scan. No delay-load resolution,
-    decompression or symbol availability check is performed.
+    use the same bounded prefix as the marker scan. Normal and DataDirectory[13]
+    delay-load imports are both parsed (delay-load DLLs reported separately).
+    Decompression and dynamic LoadLibrary resolution are not performed; static
+    import symbols are checked against an export manifest when supplied or when
+    a sibling doctor_exports.json is present.
 
     A visible entry or a version plus entry/target in one file suggests PTX.
     XLUDA's own translator strings are reported separately. Prioritize
@@ -282,7 +463,25 @@ def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _M
     if root.is_symlink() or root.is_junction() or not (root.is_file() or root.is_dir()):
         raise ValueError("Expected a regular file or directory")
 
+    manifest_exports = None
+    manifest_note = "not_checked_no_manifest"
+    if export_manifest is not None:
+        manifest_exports = _normalize_export_manifest(export_manifest)
+    elif export_manifest_path is not None:
+        manifest_exports = _normalize_export_manifest(json.loads(Path(export_manifest_path).read_text(encoding="utf-8")))
+    elif use_sibling_export_manifest:
+        sibling = Path(__file__).resolve().parent / "doctor_exports.json"
+        if sibling.is_file():
+            try:
+                manifest_exports = _normalize_export_manifest(json.loads(sibling.read_text(encoding="utf-8")))
+            except (ValueError, OSError):
+                manifest_exports = None
+                manifest_note = "sibling_export_manifest_invalid_ignored"
+
     flags, covered, blockers, tensorrt = set(), set(), set(), set()
+    delay_dlls_all, delay_cov, delay_blk, delay_trt = set(), set(), set(), set()
+    delay_ordinals = 0
+    imports_for_symbol_check = {}
     pe_files, ptx_files, evidence, no_evidence = [], [], [], []
     pe_errors, scan_errors, aten_suspects = [], [], []
     aten_modules, aten_hints, xluda_modules, truncated = [], [], [], []
@@ -328,7 +527,26 @@ def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _M
                     else:
                         pe_files.append(relative)
                         ordinals += pe["ordinal_imports_count"]
+                        delay_ordinals += pe.get("ordinal_delay_imports_count", 0)
                         _classify_imports(pe, covered, blockers, tensorrt, flags)
+                        for dname, dsyms in pe.get("delay_imports_by_dll", {}).items():
+                            delay_dlls_all.add(dname)
+                            b = dname.replace("\\", "/").rsplit("/", 1)[-1]
+                            stem = re.sub(r"^(?:api|ext)-ms-(?:win-)?", "", b)
+                            if _COVERED.fullmatch(stem):
+                                delay_cov.add(dname)
+                            elif stem.startswith(("optix", "nvoptix")):
+                                delay_blk.add(dname)
+                            elif stem.startswith("nccl"):
+                                delay_blk.add(dname)
+                            elif stem.startswith(("nvcuvid", "nvencodeapi", "nvdec", "nvenc64")):
+                                delay_blk.add(dname)
+                            elif stem.startswith("nvinfer"):
+                                delay_trt.add(dname)
+                        if manifest_exports is not None:
+                            for dname, syms in pe["imports_by_dll"].items():
+                                if dname in manifest_exports:
+                                    imports_for_symbol_check.setdefault(dname, set()).update(syms)
                         imports_torch = any("torch_cuda" in dll for dll in pe["dlls"])
                         if delayed:
                             flags.add("delay_load_not_resolved")
@@ -385,6 +603,18 @@ def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _M
         flags.add("scan_errors")
     if not evidence:
         flags.add("no_ptx_evidence")
+    if manifest_exports is not None:
+        symbol_check = _diff_imports_against_exports(
+            {k: sorted(v) for k, v in imports_for_symbol_check.items()}, manifest_exports
+        )
+        symbol_check["status"] = "checked"
+        if symbol_check["missing_total"] > 0:
+            flags.add("missing_exports_detected")
+    else:
+        symbol_check = {
+            "status": manifest_note, "checked_dlls": [], "dlls_not_in_manifest": [],
+            "missing_exports_by_dll": {}, "missing_export_samples": {}, "missing_total": 0,
+        }
     result = {
         "target": str(root),
         "estimate_kind": "heuristic_static_scan",
@@ -397,6 +627,12 @@ def inspect_directory(target: str | os.PathLike, *, max_bytes_per_file: int = _M
         "covered_cuda_dlls": sorted(covered),
         "blocker_dlls": sorted(blockers),
         "tensorrt_dlls": sorted(tensorrt),
+        "delay_load_dlls": sorted(delay_dlls_all),
+        "delay_covered_cuda_dlls": sorted(delay_cov),
+        "delay_blocker_dlls": sorted(delay_blk),
+        "delay_tensorrt_dlls": sorted(delay_trt),
+        "ordinal_delay_imports_count": delay_ordinals,
+        "symbol_check": symbol_check,
         "tensorrt_engine_files": tensorrt_engine_files,
         "ptx_evidence_files": evidence,
         "no_ptx_evidence_pe_files": no_evidence,
@@ -435,6 +671,19 @@ def _diagnose(result):
         advice.append("Incomplete scan. Increase byte budgets or scan individual files before deciding.")
     if result["pe_errors"] or result["scan_errors"]:
         advice.append("Check the listed files and rescan a complete, unpacked distribution.")
+    if "missing_exports_detected" in flags:
+        sc = result.get("symbol_check", {})
+        miss_dlls = sorted(sc.get("missing_exports_by_dll", {}))
+        advice.append(
+            "Static imports reference export names absent from the XLUDA export manifest (LoadLibrary bind will fail) "
+            f"in {_sample(miss_dlls)}. Match XLUDA DLL versions to the target's expected CUDA DLL versions."
+        )
+    if result.get("delay_blocker_dlls"):
+        advice.append(
+            "Delay-loaded DLLs include potential blockers (" + _sample(result["delay_blocker_dlls"]) + "). "
+            "Delay-loaded DLLs are only loaded when the feature is invoked: optional paths may still work, "
+            "but enabling those features (e.g. OptiX) is expected to fail."
+        )
     if "optix_required_or_linked" in flags:
         advice.append("Disable OptiX tracing and denoising. Try Cycles CUDA or CPU instead.")
     if "nccl_linked" in flags:
@@ -513,6 +762,9 @@ def render_markdown_report(result: dict) -> str:
         f"- **Blockers if required**  {_sample(r['blocker_dlls'])}",
         f"- **TensorRT imports**  {_sample(r['tensorrt_dlls'])}",
         f"- **TensorRT engine files (by name only)**  {_sample(r['tensorrt_engine_files'])}",
+        f"- **Delay-load DLLs**  {_sample(r.get('delay_load_dlls', []))}",
+        f"- **Delay-load potential blockers (optional until called)**  {_sample(r.get('delay_blocker_dlls', []))}",
+        f"- **Symbol check status / missing normal exports**  {r.get('symbol_check', {}).get('status', 'unknown')} / {r.get('symbol_check', {}).get('missing_total', 0)}",
         f"- **XLUDA runtime files excluded from marker evidence**  {_sample(r['xluda_runtime_files'])}",
         f"- **PTX evidence**  {_sample(r['ptx_evidence_files'])}",
         f"- **PE files without visible PTX evidence**  {_sample(r['no_ptx_evidence_pe_files'])}",
@@ -553,13 +805,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", type=Path, metavar="OUT")
     parser.add_argument("--max-bytes-per-file", type=int, default=_MAX_FILE)
     parser.add_argument("--max-total-bytes", type=int, default=_MAX_TOTAL)
+    parser.add_argument("--export-manifest", type=Path, metavar="JSON")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code)
     try:
         result = inspect_directory(args.path, max_bytes_per_file=args.max_bytes_per_file,
-                                   max_total_bytes=args.max_total_bytes)
+                                   max_total_bytes=args.max_total_bytes,
+                                   export_manifest_path=args.export_manifest)
         if args.json:
             _write_json(args.json, result)
         print(render_markdown_report(result), end="")

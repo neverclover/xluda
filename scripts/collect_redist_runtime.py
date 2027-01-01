@@ -27,6 +27,7 @@ import argparse
 from collections.abc import Iterable, Iterator, Mapping
 import json
 import ntpath
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -43,6 +44,23 @@ from tools.redist_dependency_plan import classify_dll
 
 
 ONEAPI_REDIST_SUBDIRS = ("compiler", "mkl", "dpcpp-ct", "dnnl", "tbb", "umf")
+# Search priority measured on A770 for component-unique file selection.
+DRIVER_ONLY_SEARCH_SUBDIRS = ("umf", "tcm", "tbb", "mkl", "dnnl", "ocloc", "compiler")
+DRIVER_ONLY_LICENSE_COMPONENTS = ("compiler", "mkl", "dnnl", "tbb", "umf", "tcm", "ocloc")
+DRIVER_ONLY_REDIST_PROFILE = "measured_a770_driver_only_sycl_ocloc_v1"
+# Verified on A770 (2027-01-01) with PATH = bundled_bin + System32 ONLY (no oneAPI
+# directories on PATH, OCLOC_PATH unset, fresh .a770bin cache): 32/32 XLUDA DLLs load,
+# sm_86 PTX FMA and ex2/sqrt kernels compile via bundled ocloc64.dll and run with exact
+# results, and cuBLAS SGEMM via cudart/cublas runs correctly (oneMKL SYCL backend).
+MEASURED_DRIVER_ONLY_REDIST_DLLS = (
+    "dnnl.dll", "igc-default64.dll", "igdfcl64.dll", "libhwloc-15.dll", "libiomp5md.dll",
+    "libmmd.dll", "mkl_core.3.dll", "mkl_sequential.3.dll", "mkl_sycl_blas.6.dll",
+    "mkl_sycl_dft.6.dll", "mkl_sycl_lapack.6.dll", "mkl_sycl_rng.6.dll",
+    "mkl_sycl_sparse.6.dll", "mkl_tbb_thread.3.dll", "ocloc64.dll",
+    "opencl-clang264.dll", "svml_dispmd.dll", "sycl9.dll", "tbb12.dll",
+    "tcm.dll", "umf.dll", "ur_adapter_level_zero.dll", "ur_adapter_level_zero_v2.dll",
+    "ur_loader.dll", "ur_win_proxy_loader.dll",
+)
 LICENSE_CANDIDATES = ("LICENSE.txt", "LICENSE", "licensing", "license")
 _MAX_LICENSE_FILES = 40
 _MAX_LICENSE_BYTES = 16 * 1024 * 1024
@@ -307,6 +325,112 @@ def collect_redist_bundle(
         "missing_dlls": missing,
         "warnings": warnings,
     }
+
+
+def stage_driver_only_redist_into_bin(
+    *,
+    oneapi_root: Path | str,
+    stage_bin_dir: Path | str,
+    bundle_root: Path | str,
+) -> dict:
+    """Stage the verified 25-DLL redist set into stage/bin plus licenses into bundle.
+
+    Pure file copy + SHA-256 check (never loads DLLs). Fails closed on any missing
+    redist DLL, any overwrite collision with an existing file in stage_bin_dir, or
+    any component lacking non-empty license text. Writes redist_manifest.json in
+    bundle_root so the outer release manifest covers it.
+    """
+    root = _source_root(oneapi_root)
+    broot = _resolve(bundle_root, strict=True)
+    sbin = _resolve(stage_bin_dir, strict=True)
+    if not broot.is_dir() or not sbin.is_dir() or sbin.parent != broot or sbin.name != "bin":
+        raise ValueError("stage_bin_dir must be the bin subdirectory directly inside bundle_root")
+    for p in (broot, sbin):
+        if p.is_symlink() or (os_name_nt() and p.is_junction()):
+            raise ValueError(f"refusing symlink/junction staging path: {p}")
+
+    discovery = discover_oneapi_runtime(root, MEASURED_DRIVER_ONLY_REDIST_DLLS,
+                                        search_subdirs=DRIVER_ONLY_SEARCH_SUBDIRS)
+    if discovery["missing"]:
+        raise ValueError(f"Missing verified driver-only redist DLLs: {discovery['missing']}")
+
+    files_meta = {}
+    for name in sorted(discovery["found"]):
+        src = Path(discovery["found"][name])
+        if not src.is_file() or src.is_symlink():
+            raise ValueError(f"invalid redist source file: {src}")
+        dest = sbin / name
+        if dest.exists():
+            raise ValueError(f"refusing to overwrite existing file in stage bin: {dest}")
+        shutil.copy2(src, dest)
+        digest = sha256_file(src)
+        if sha256_file(dest) != digest:
+            raise OSError(f"redist copy hash mismatch for {name}")
+        files_meta[name] = {"sha256": digest, "bytes": dest.stat().st_size}
+
+    lic_root = broot / "licenses"
+    lic_root.mkdir(parents=True, exist_ok=True)
+    if lic_root.is_symlink() or (os_name_nt() and lic_root.is_junction()):
+        raise ValueError(f"unsafe license output directory: {lic_root}")
+    lic_rel = []
+    for comp in DRIVER_ONLY_LICENSE_COMPONENTS:
+        doc_dir = root / comp / "latest" / "share" / "doc" / comp
+        comp_copied = []
+        if doc_dir.is_dir():
+            candidates = sorted(
+                (p for p in doc_dir.rglob("*")
+                 if p.is_file() and not p.is_symlink()
+                 and (p.name.lower().startswith("license") or "third-party" in p.name.lower())),
+                key=lambda p: str(p.relative_to(doc_dir)).lower(),
+            )
+            for f in candidates[:40]:
+                size = f.stat().st_size
+                if not (0 < size <= 16 * 1024 * 1024):
+                    continue
+                sub_rel = f.relative_to(doc_dir)
+                target = lic_root / comp / sub_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    raise ValueError(f"duplicate license destination: {target}")
+                shutil.copy2(f, target)
+                rel = target.relative_to(broot).as_posix()
+                lic_rel.append(rel)
+                comp_copied.append(rel)
+        if not comp_copied:
+            raise ValueError(f"Missing non-empty redist license text for component: {comp}")
+
+    manifest = {
+        "format_version": 1,
+        "profile": DRIVER_ONLY_REDIST_PROFILE,
+        "redist_files": files_meta,
+        "license_files": sorted(lic_rel),
+        "verified_scope": (
+            "Isolated PATH = bundled_bin + System32 (no oneAPI paths, OCLOC_PATH unset, "
+            "fresh .a770bin cache): 32/32 XLUDA DLL LoadLibrary OK; sm_86 PTX FMA, ex2.approx, "
+            "sqrt.approx kernels compiled via bundled ocloc64.dll and ran on A770 with "
+            "correct outputs; cudart cudaMalloc + cublasSgemm returned exact reference values."
+        ),
+    }
+    mpath = broot / "redist_manifest.json"
+    tmp = broot / "redist_manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    os_replace(tmp, mpath)
+    return {
+        "ok": True,
+        "profile": DRIVER_ONLY_REDIST_PROFILE,
+        "redist_dll_count": len(files_meta),
+        "redist_dlls": sorted(files_meta),
+        "license_file_count": len(lic_rel),
+        "redist_manifest_path": str(mpath),
+    }
+
+
+def os_name_nt() -> bool:
+    return os.name == "nt"
+
+
+def os_replace(src: Path, dst: Path) -> None:
+    os.replace(src, dst)
 
 
 def main(argv: list[str] | None = None) -> int:

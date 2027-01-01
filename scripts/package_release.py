@@ -11,7 +11,15 @@ Run in PowerShell from the repository root, with outputs outside the repository.
     python scripts/package_release.py verify-zip --zip ../release.zip --work-dir ../unpacked
 
 Repeat --extra-file for additional runtime files. Test DLLs and executables
-are always excluded from bin/. Use --force only for a disposable staging
+are always excluded from bin/. Pass --include-doctor for official release
+bundles to stage tools/xluda_doctor.py, its wrapper and a version-matched
+doctor_exports.json, and --include-redist to bundle the measured 25-DLL oneAPI
+redist set plus component license texts (both off by default for library/API
+compatibility). Pass --include-doctor for official release
+bundles to stage tools/xluda_doctor.py, its wrapper and a version-matched
+doctor_exports.json, and --include-redist to bundle the measured 25-DLL oneAPI
+redist set plus component license texts (both off by default for library/API
+compatibility). Use --force only for a disposable staging
 directory. It replaces its contents after the new tree has been assembled.
 The manifest covers all payload files, including the Python DG2 kernels.
 Test kernel caches are excluded. The ZIP preserves UTF-8 names and zero-byte
@@ -58,6 +66,8 @@ HELPERS = (
     "uninstall-terminal.ps1",
     "prewarm_blender_cycles_cache.py",
     "build_esimd_kernels.py",
+    "release_manifest_guard.ps1",
+    "build_doctor_exports.py",
 )
 CHUNK_SIZE = 1024 * 1024
 
@@ -118,7 +128,21 @@ def _runtime_files(source_bin: Path, extras: list[str]) -> list[Path]:
     return files
 
 
-def _stage_files(repo_root: Path, binaries: list[Path], stage: Path) -> None:
+def _load_sibling_script(name: str):
+    import importlib.util
+    path = Path(__file__).resolve().parent / name
+    if not path.is_file():
+        raise ValueError(f"Missing sibling packaging helper: {path}")
+    spec = importlib.util.spec_from_file_location(f"_xluda_{path.stem}_helper", path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Cannot load packaging helper: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _stage_files(repo_root: Path, binaries: list[Path], stage: Path, *,
+                 include_doctor: bool = False) -> None:
     (stage / "bin").mkdir()
     for path in binaries:
         shutil.copy2(path, stage / "bin")
@@ -143,6 +167,23 @@ def _stage_files(repo_root: Path, binaries: list[Path], stage: Path) -> None:
             _reject_link(path)
             shutil.copy2(path, stage / "scripts")
 
+    if include_doctor:
+        tool_src = repo_root / "tools" / "xluda_doctor.py"
+        cmd_src = repo_root / "scripts" / "xluda-doctor.cmd"
+        notice_src = repo_root / "scripts" / "release_boundary_notice.md"
+        for p in (tool_src, cmd_src, notice_src):
+            _reject_link(p)
+            if not p.is_file():
+                raise ValueError(f"include_doctor requested but required file missing: {p}")
+        tdir = stage / "tools"
+        tdir.mkdir(exist_ok=True)
+        shutil.copy2(tool_src, tdir / "xluda_doctor.py")
+        shutil.copy2(cmd_src, tdir / "xluda-doctor.cmd")
+        shutil.copy2(notice_src, stage / "COMPATIBILITY_BOUNDARIES.md")
+        helper = _load_sibling_script("build_doctor_exports.py")
+        helper.write_export_manifest(stage / "bin", tdir / "doctor_exports.json",
+                                     repo_root=repo_root)
+
 
 def build_release_staging(
     *,
@@ -153,6 +194,9 @@ def build_release_staging(
     compiler_info: str = "",
     extra_runtime_files: list[str] | None = None,
     force: bool = False,
+    include_doctor: bool = False,
+    include_redist: bool = False,
+    oneapi_root: Path | str | None = None,
 ) -> dict:
     """Assemble a fresh tree beside the destination before replacing an old stage."""
     _reject_link(out_dir)
@@ -168,13 +212,25 @@ def build_release_staging(
     with tempfile.TemporaryDirectory(dir=out_dir.parent) as temp:
         stage = Path(temp) / "stage"
         stage.mkdir()
-        _stage_files(repo_root, binaries, stage)
+        _stage_files(repo_root, binaries, stage, include_doctor=include_doctor)
+        redist_note = "oneAPI runtime DLLs required unless installed separately"
+        if include_redist:
+            cr = _load_sibling_script("collect_redist_runtime.py")
+            cr.stage_driver_only_redist_into_bin(
+                oneapi_root=oneapi_root or r"C:\Program Files (x86)\Intel\oneAPI",
+                stage_bin_dir=stage / "bin",
+                bundle_root=stage,
+            )
+            redist_note = (
+                "Bundled Intel oneAPI runtime redist DLLs and license texts included "
+                "(see licenses/ and redist_manifest.json)"
+            )
         manifest = {
             "format_version": FORMAT_VERSION,
             "commit": commit,
             "compiler_info": compiler_info,
             "created_utc": datetime.now(timezone.utc).isoformat(),
-            "oneapi_runtime_note": "oneAPI runtime DLLs required unless installed separately",
+            "oneapi_runtime_note": redist_note,
             "files": {name: _file_info(path) for name, path in _bundle_files(stage).items()},
         }
         (stage / MANIFEST_NAME).write_text(
@@ -333,6 +389,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     build.add_argument("--compiler-info", default="")
     build.add_argument("--extra-file", action="append", help="Extra file name in source-bin (repeatable)")
     build.add_argument("--force", action="store_true", help="Replace the entire existing stage")
+    build.add_argument("--include-doctor", action=argparse.BooleanOptionalAction, default=False,
+                       help="Bundle xluda-doctor, generated export manifest and boundary notice "
+                            "(pass --include-doctor for official release bundles; default off)")
+    build.add_argument("--include-redist", action="store_true",
+                       help="Stage the 25-DLL verified driver-only redist set and license texts "
+                            "into bin/ and licenses/ (off by default)")
+    build.add_argument("--oneapi-root", type=Path, default=None,
+                       help="Intel oneAPI root for --include-redist source discovery")
     build.add_argument("--zip", type=Path)
 
     verify = commands.add_parser("verify", help="Verify a directory or temporarily unpack a ZIP")
@@ -357,6 +421,9 @@ def main(argv: list[str] | None = None) -> int:
                 compiler_info=args.compiler_info,
                 extra_runtime_files=args.extra_file,
                 force=args.force,
+                include_doctor=args.include_doctor,
+                include_redist=args.include_redist,
+                oneapi_root=args.oneapi_root,
             )
             result = {"ok": True, "out_dir": str(args.out_dir), "files": len(manifest["files"])}
             if args.zip:
