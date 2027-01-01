@@ -1,4 +1,6 @@
 #include "ptx_internal.h"
+#include <windows.h>
+#include <atomic>
 
 #include <algorithm>
 #include <cctype>
@@ -33,6 +35,7 @@ struct a770_compiled_module_s {
     std::string ocl_source;
     std::vector<a770_kernel_meta_t> kernels;
     std::vector<a770_ptx_global_meta_t> globals;
+    std::string cache_path;
 };
 
 namespace a770 {
@@ -200,7 +203,7 @@ static bool read_all_bytes(const std::string& path, std::vector<uint8_t>& out) {
 }
 
 static constexpr uint32_t kCacheMagic   = 0x31435450u; /* "PTC1" */
-static constexpr uint32_t kCacheVersion = 1u;
+static constexpr uint32_t kCacheVersion = 2u;
 
 #pragma pack(push, 1)
 struct CacheFileHeader {
@@ -242,7 +245,9 @@ static bool load_cache_entry(const std::string& cache_path, a770_compiled_module
     return true;
 }
 
-static void save_cache_entry(const std::string& cache_path, const a770_compiled_module_s& mod) {
+static bool save_cache_entry(const std::string& cache_path, const a770_compiled_module_s& mod) {
+    if (mod.binary.empty()) return false;
+    static std::atomic<unsigned long> s_tmp_seq{1};
     CacheFileHeader hdr{};
     hdr.magic = kCacheMagic;
     hdr.version = kCacheVersion;
@@ -251,9 +256,11 @@ static void save_cache_entry(const std::string& cache_path, const a770_compiled_
     hdr.binary_size = static_cast<uint64_t>(mod.binary.size());
     hdr.ocl_len = static_cast<uint64_t>(mod.ocl_source.size());
 
-    std::string tmp_path = cache_path + ".tmp" + std::to_string(GetCurrentProcessId());
+    const unsigned long seq = s_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::string tmp_path = cache_path + ".tmp" + std::to_string(GetCurrentProcessId()) +
+                          "_" + std::to_string(GetCurrentThreadId()) + "_" + std::to_string(seq);
     FILE* f = std::fopen(tmp_path.c_str(), "wb");
-    if (!f) return;
+    if (!f) return false;
     bool ok = true;
     ok = ok && (std::fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr));
     if (!mod.kernels.empty()) {
@@ -268,10 +275,12 @@ static void save_cache_entry(const std::string& cache_path, const a770_compiled_
     }
     std::fclose(f);
     if (ok) {
-        MoveFileExA(tmp_path.c_str(), cache_path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    } else {
-        DeleteFileA(tmp_path.c_str());
+        if (MoveFileExA(tmp_path.c_str(), cache_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
     }
+    DeleteFileA(tmp_path.c_str());
+    return false;
 }
 
 /* ============================================================================
@@ -446,6 +455,19 @@ static bool ensure_ocloc_loaded_locked() {
     if (env_p && env_p[0] != '\0') {
         candidates.emplace_back(env_p);
     }
+    HMODULE self_mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&ensure_ocloc_loaded_locked), &self_mod) && self_mod) {
+        char self_path[MAX_PATH];
+        DWORD len = GetModuleFileNameA(self_mod, self_path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            char* slash = std::strrchr(self_path, '\\');
+            if (!slash) slash = std::strrchr(self_path, '/');
+            if (slash) {
+                candidates.emplace_back(std::string(self_path, static_cast<size_t>(slash - self_path + 1)) + "ocloc64.dll");
+            }
+        }
+    }
     candidates.emplace_back("C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\latest\\bin\\ocloc64.dll");
     candidates.emplace_back("ocloc64.dll");
 
@@ -465,7 +487,7 @@ static bool ensure_ocloc_loaded_locked() {
         }
         FreeLibrary(h);
     }
-    g_ocloc.load_err = "Failed to load ocloc64.dll (checked OCLOC_PATH, C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\latest\\bin\\ocloc64.dll, and PATH)";
+    g_ocloc.load_err = "Failed to load ocloc64.dll (checked OCLOC_PATH, adjacent module dir ocloc64.dll, C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\latest\\bin\\ocloc64.dll, and PATH)";
     return false;
 }
 
@@ -1378,7 +1400,7 @@ static std::string compute_build_translator_fingerprint() {
     /* Hash a schema tag plus translator probe output rather than __DATE__/__TIME__/PE
      * timestamps: relinking cuda_a770_ptx.dll without changing translation output must
      * not invalidate warm .a770bin caches on disk. Bump schema tag when prelude rules change. */
-    const char* build_stamp = "ocloc_translator_schema:v4";
+    const char* build_stamp = "ocloc_translator_schema:v5";
     h.update(build_stamp, std::strlen(build_stamp));
 
     /* Translate a canonical 3-line mini-PTX snippet once via ptx_translate_internal
@@ -1411,6 +1433,158 @@ static const std::string& get_build_translator_fingerprint() {
     return kCachedFp;
 }
 
+static std::string compute_compiler_fingerprint_once() {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> gk(g_ocloc.mu);
+        if (ensure_ocloc_loaded_locked() && g_ocloc.dll) {
+            char mod_path[MAX_PATH];
+            DWORD n = GetModuleFileNameA(g_ocloc.dll, mod_path, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) path.assign(mod_path, n);
+        }
+    }
+    if (!path.empty()) {
+        std::vector<uint8_t> bytes;
+        if (read_all_bytes(path, bytes) && !bytes.empty()) {
+            Sha256 sh;
+            sh.update(bytes.data(), bytes.size());
+            return std::string("compiler:ocloc_sha256:") + sh.finalize_hex();
+        }
+    }
+    return "compiler:unknown";
+}
+
+static const std::string& get_compiler_fingerprint() {
+    static const std::string kCached = compute_compiler_fingerprint_once();
+    return kCached;
+}
+
+typedef int (*FnGetDriverFp)(int, char*, size_t);
+static std::string compute_driver_fingerprint_once() {
+    HMODULE hCore = GetModuleHandleA("cuda_a770_core.dll");
+    if (hCore) {
+        FnGetDriverFp fn = reinterpret_cast<FnGetDriverFp>(GetProcAddress(hCore, "a770_driver_fingerprint"));
+        if (fn) {
+            char buf[128];
+            buf[0] = '\0';
+            if (fn(0, buf, sizeof(buf)) == 0 && buf[0] != '\0') {
+                return std::string("umd:") + buf;
+            }
+        }
+    }
+    return "umd:unknown";
+}
+
+static const std::string& get_driver_fingerprint() {
+    static const std::string kCached = compute_driver_fingerprint_once();
+    return kCached;
+}
+
+static void hash_framed_bytes(Sha256& h, const void* data, size_t n) {
+    uint64_t len = static_cast<uint64_t>(n);
+    h.update(&len, sizeof(len));
+    if (n) h.update(data, n);
+}
+static void hash_framed_str(Sha256& h, const std::string& s) {
+    hash_framed_bytes(h, s.data(), s.size());
+}
+static void hash_framed_cstr(Sha256& h, const char* s) {
+    hash_framed_str(h, std::string(s ? s : ""));
+}
+
+static std::string compute_module_cache_key(
+    const char* tag, const std::string& build_fp, const std::string& compiler_fp, const std::string& driver_fp,
+    int is_opencl_source, int fp64_mode, int target_sm, const char* dev, const char* ext,
+    const std::string& salt, const void* payload, size_t payload_size) {
+    Sha256 h;
+    hash_framed_cstr(h, tag);
+    h.update(&kCacheVersion, sizeof(kCacheVersion));
+    hash_framed_str(h, build_fp);
+    hash_framed_str(h, compiler_fp);
+    hash_framed_str(h, driver_fp);
+    h.update(&is_opencl_source, sizeof(is_opencl_source));
+    h.update(&fp64_mode, sizeof(fp64_mode));
+    h.update(&target_sm, sizeof(target_sm));
+    hash_framed_cstr(h, dev);
+    hash_framed_cstr(h, ext);
+    hash_framed_str(h, salt);
+    hash_framed_bytes(h, payload, payload_size);
+    return h.finalize_hex();
+}
+
+static std::mutex& cache_shard_mutex(const std::string& key) {
+    static std::mutex shards[64];
+    return shards[std::hash<std::string>{}(key) & 63u];
+}
+
+static void append_json_hex4(std::string& out, uint32_t v) {
+    static const char* hex = "0123456789abcdef";
+    out.push_back('\\');
+    out.push_back('u');
+    out.push_back(hex[(v >> 12) & 0xF]);
+    out.push_back(hex[(v >> 8) & 0xF]);
+    out.push_back(hex[(v >> 4) & 0xF]);
+    out.push_back(hex[v & 0xF]);
+}
+
+static bool append_json_escaped_string(std::string& out, const char* s) {
+    if (!s) return false;
+    out.push_back('"');
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s);
+    size_t i = 0, n = std::strlen(s);
+    while (i < n) {
+        uint32_t cp = 0;
+        uint8_t b0 = p[i];
+        if (b0 < 0x80) { cp = b0; ++i; }
+        else if ((b0 & 0xE0) == 0xC0) {
+            if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x1F) << 6) | (p[i + 1] & 0x3F);
+            if (cp < 0x80) return false;
+            i += 2;
+        } else if ((b0 & 0xF0) == 0xE0) {
+            if (i + 2 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) | (p[i + 2] & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            i += 3;
+        } else if ((b0 & 0xF8) == 0xF0) {
+            if (i + 3 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80) return false;
+            cp = ((b0 & 0x07) << 18) | ((p[i + 1] & 0x3F) << 12) | ((p[i + 2] & 0x3F) << 6) | (p[i + 3] & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            i += 4;
+        } else return false;
+
+        switch (cp) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case 0x08: out += "\\b"; break;
+            case 0x0C: out += "\\f"; break;
+            case 0x0A: out += "\\n"; break;
+            case 0x0D: out += "\\r"; break;
+            case 0x09: out += "\\t"; break;
+            default:
+                if (cp < 0x20) append_json_hex4(out, cp);
+                else if (cp <= 0x7F) out.push_back(static_cast<char>(cp));
+                else if (cp <= 0xFFFF) append_json_hex4(out, cp);
+                else {
+                    uint32_t v = cp - 0x10000;
+                    append_json_hex4(out, 0xD800 + (v >> 10));
+                    append_json_hex4(out, 0xDC00 + (v & 0x3FF));
+                }
+        }
+    }
+    out.push_back('"');
+    return true;
+}
+
+static bool is_lower_hex64(const char* s) {
+    if (!s || std::strlen(s) != 64) return false;
+    for (int i = 0; i < 64; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 } // namespace a770
 
 /* ============================================================================
@@ -1419,7 +1593,7 @@ static const std::string& get_build_translator_fingerprint() {
 
 extern "C" {
 
-A770_PTX_API int a770_ptx_compile_image(
+A770_PTX_API int a770_ptx_compile_image_ex(
     const void* image,
     size_t image_size,
     const char* device_name,
@@ -1427,7 +1601,8 @@ A770_PTX_API int a770_ptx_compile_image(
     const char* extra_options,
     a770_compiled_module_t* out_mod,
     char* err_buf,
-    size_t err_buf_size)
+    size_t err_buf_size,
+    int flags)
 {
     if (!out_mod) {
         a770::ptx_set_error(err_buf, err_buf_size, "out_mod is null");
@@ -1456,34 +1631,33 @@ A770_PTX_API int a770_ptx_compile_image(
     std::string cache_key;
     std::string cache_path;
     bool can_cache = (hash_size > 0);
+    std::unique_lock<std::mutex> shard_lk;
+    const bool force_recompile = (flags & A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE) != 0;
     if (can_cache) {
         int target_sm = a770::get_effective_ptx_target_sm();
         const std::string& build_fp = a770::get_build_translator_fingerprint();
+        const std::string& compiler_fp = a770::get_compiler_fingerprint();
+        const std::string& driver_fp = a770::get_driver_fingerprint();
         const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
-        a770::Sha256 h;
-        const char* tag = "a770_ptx_v3";
-        h.update(tag, std::strlen(tag));
-        h.update(build_fp.data(), build_fp.size());
-        if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
-        h.update(&is_opencl_source, sizeof(is_opencl_source));
-        h.update(&fp64_mode, sizeof(fp64_mode));
-        h.update(&target_sm, sizeof(target_sm));
-        h.update(dev, std::strlen(dev));
-        h.update("|", 1);
-        h.update(ext, std::strlen(ext));
-        h.update("|", 1);
-        h.update(image, hash_size);
-        cache_key = h.finalize_hex();
+        cache_key = a770::compute_module_cache_key(
+            "a770_ptx_v4", build_fp, compiler_fp, driver_fp, is_opencl_source, fp64_mode,
+            target_sm, dev, ext, salt_str, image, hash_size);
         cache_path = cache_dir + cache_key + ".a770bin";
+        shard_lk = std::unique_lock<std::mutex>(a770::cache_shard_mutex(cache_key));
 
-        auto* mod = new a770_compiled_module_s();
-        if (a770::load_cache_entry(cache_path, *mod)) {
-            A770_TRACE("PTX cache HIT: %s (%zu bytes, %zu kernels)",
-                       cache_key.substr(0, 12).c_str(), mod->binary.size(), mod->kernels.size());
-            *out_mod = mod;
-            return 0;
+        if (!force_recompile) {
+            auto* mod = new a770_compiled_module_s();
+            if (a770::load_cache_entry(cache_path, *mod)) {
+                mod->cache_path = cache_path;
+                A770_TRACE("PTX cache HIT: %s (%zu bytes, %zu kernels)",
+                           cache_key.substr(0, 12).c_str(), mod->binary.size(), mod->kernels.size());
+                *out_mod = mod;
+                return 0;
+            }
+            delete mod;
+        } else {
+            DeleteFileA(cache_path.c_str());
         }
-        delete mod;
     }
 
     std::string ptx_text;
@@ -1517,30 +1691,28 @@ A770_PTX_API int a770_ptx_compile_image(
             if (!can_cache && !ptx_text.empty()) {
                 int target_sm = a770::get_effective_ptx_target_sm();
                 const std::string& build_fp = a770::get_build_translator_fingerprint();
+                const std::string& compiler_fp = a770::get_compiler_fingerprint();
+                const std::string& driver_fp = a770::get_driver_fingerprint();
                 const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
-                a770::Sha256 h;
-                const char* tag = "a770_ptx_v3";
-                h.update(tag, std::strlen(tag));
-                h.update(build_fp.data(), build_fp.size());
-                if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
-                h.update(&fp64_mode, sizeof(fp64_mode));
-                h.update(&target_sm, sizeof(target_sm));
-                h.update(dev, std::strlen(dev));
-                h.update("|", 1);
-                h.update(ext, std::strlen(ext));
-                h.update("|", 1);
-                h.update(ptx_text.data(), ptx_text.size());
-                cache_key = h.finalize_hex();
+                cache_key = a770::compute_module_cache_key(
+                    "a770_ptx_unwrap_v4", build_fp, compiler_fp, driver_fp, is_opencl_source, fp64_mode,
+                    target_sm, dev, ext, salt_str, ptx_text.data(), ptx_text.size());
                 cache_path = cache_dir + cache_key + ".a770bin";
                 can_cache = true;
+                shard_lk = std::unique_lock<std::mutex>(a770::cache_shard_mutex(cache_key));
 
-                auto* mod = new a770_compiled_module_s();
-                if (a770::load_cache_entry(cache_path, *mod)) {
-                    A770_TRACE("PTX cache HIT (unwrapped): %s", cache_key.substr(0, 12).c_str());
-                    *out_mod = mod;
-                    return 0;
+                if (!force_recompile) {
+                    auto* mod = new a770_compiled_module_s();
+                    if (a770::load_cache_entry(cache_path, *mod)) {
+                        mod->cache_path = cache_path;
+                        A770_TRACE("PTX cache HIT (unwrapped): %s", cache_key.substr(0, 12).c_str());
+                        *out_mod = mod;
+                        return 0;
+                    }
+                    delete mod;
+                } else {
+                    DeleteFileA(cache_path.c_str());
                 }
-                delete mod;
             }
 
             if (!a770::ptx_translate_internal(ptx_text.data(), ptx_text.size(), fp64_mode, ocl_text, kernels, err)) {
@@ -1583,13 +1755,64 @@ A770_PTX_API int a770_ptx_compile_image(
     mod->ocl_source = std::move(ocl_text);
     mod->kernels = std::move(kernels);
 
+    mod->cache_path = cache_path;
     if (can_cache) {
-        a770::save_cache_entry(cache_path, *mod);
+        (void)a770::save_cache_entry(cache_path, *mod);
         A770_TRACE("PTX cache SAVE: %s (%zu bytes, %zu kernels, spirv=%d)",
                    cache_key.substr(0, 12).c_str(), mod->binary.size(), mod->kernels.size(), mod->is_spirv);
     }
 
     *out_mod = mod;
+    return 0;
+}
+
+A770_PTX_API int a770_ptx_compile_image(
+    const void* image, size_t image_size, const char* device_name, int is_opencl_source,
+    const char* extra_options, a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size)
+{
+    return a770_ptx_compile_image_ex(image, image_size, device_name, is_opencl_source,
+                                     extra_options, out_mod, err_buf, err_buf_size, 0);
+}
+
+A770_PTX_API int a770_compiled_get_cache_path(a770_compiled_module_t mod, char* out_path, size_t buf_cap) {
+    if (!mod || !out_path || buf_cap == 0) return -1;
+    out_path[0] = '\0';
+    if (mod->cache_path.empty() || mod->cache_path.size() >= buf_cap) return -2;
+    std::memcpy(out_path, mod->cache_path.data(), mod->cache_path.size());
+    out_path[mod->cache_path.size()] = '\0';
+    return 0;
+}
+
+A770_PTX_API int a770_ptx_compute_cache_key_sha256(
+    const char* source_sha256, int32_t target_sm, const char* compiler_fp, const char* driver_fp,
+    int32_t cache_version, const char* extra_salt, char* out65, size_t cap)
+{
+    if (!out65 || cap < 65) return -1;
+    out65[0] = '\0';
+    if (!a770::is_lower_hex64(source_sha256) || target_sm < 30 || target_sm > 120 || cache_version < 1 ||
+        !compiler_fp || !compiler_fp[0] || !driver_fp || !driver_fp[0] || !extra_salt) {
+        return -2;
+    }
+    std::string j;
+    j.reserve(512);
+    j += "{\"cache_version\":";
+    j += std::to_string(cache_version);
+    j += ",\"compiler_fp\":";
+    if (!a770::append_json_escaped_string(j, compiler_fp)) return -3;
+    j += ",\"driver_fp\":";
+    if (!a770::append_json_escaped_string(j, driver_fp)) return -3;
+    j += ",\"extra_salt\":";
+    if (!a770::append_json_escaped_string(j, extra_salt)) return -3;
+    j += ",\"source_sha256\":\"";
+    j.append(source_sha256, 64);
+    j += "\",\"target_sm\":";
+    j += std::to_string(target_sm);
+    j.push_back('}');
+    a770::Sha256 h;
+    h.update(j.data(), j.size());
+    std::string hex = h.finalize_hex();
+    std::memcpy(out65, hex.data(), 64);
+    out65[64] = '\0';
     return 0;
 }
 
@@ -1736,7 +1959,7 @@ A770_PTX_API uint32_t a770_ptx_count_entries(
     return a770::ptx_count_entries_internal(ptx_text, ptx_len);
 }
 
-A770_PTX_API int a770_ptx_compile_single_entry(
+A770_PTX_API int a770_ptx_compile_single_entry_ex(
     const char* ptx_text,
     size_t ptx_len,
     const char* entry_name,
@@ -1744,7 +1967,8 @@ A770_PTX_API int a770_ptx_compile_single_entry(
     const char* extra_options,
     a770_compiled_module_t* out_mod,
     char* err_buf,
-    size_t err_buf_size)
+    size_t err_buf_size,
+    int flags)
 {
     if (!out_mod) {
         a770::ptx_set_error(err_buf, err_buf_size, "out_mod is null");
@@ -1780,25 +2004,20 @@ A770_PTX_API int a770_ptx_compile_single_entry(
     std::string cache_key;
     std::string cache_path;
     {
-        a770::Sha256 h;
-        const char* tag = "a770_ptx_single_v3";
-        h.update(tag, std::strlen(tag));
-        h.update(build_fp.data(), build_fp.size());
-        if (!salt_str.empty()) h.update(salt_str.data(), salt_str.size());
-        h.update(&fp64_mode, sizeof(fp64_mode));
-        h.update(&target_sm, sizeof(target_sm));
-        h.update(dev, std::strlen(dev));
-        h.update("|", 1);
-        h.update(ext, std::strlen(ext));
-        h.update("|", 1);
-        h.update(sliced_ptx.data(), sliced_ptx.size());
-        cache_key = h.finalize_hex();
+        const std::string& compiler_fp = a770::get_compiler_fingerprint();
+        const std::string& driver_fp = a770::get_driver_fingerprint();
+        cache_key = a770::compute_module_cache_key(
+            "a770_ptx_single_v4", build_fp, compiler_fp, driver_fp, 0, fp64_mode,
+            target_sm, dev, ext, salt_str, sliced_ptx.data(), sliced_ptx.size());
         cache_path = cache_dir + cache_key + ".a770bin";
     }
+    std::unique_lock<std::mutex> shard_lk(a770::cache_shard_mutex(cache_key));
+    const bool force_recompile = (flags & A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE) != 0;
 
-    {
+    if (!force_recompile) {
         auto* mod = new a770_compiled_module_s();
         if (a770::load_cache_entry(cache_path, *mod)) {
+            mod->cache_path = cache_path;
             mod->globals = std::move(sliced_globals);
             A770_TRACE("PTX single-entry cache HIT: '%s' %s (%zu bytes, sliced %zu/%zu, globals=%zu)",
                        entry_name, cache_key.substr(0, 12).c_str(),
@@ -1807,6 +2026,8 @@ A770_PTX_API int a770_ptx_compile_single_entry(
             return 0;
         }
         delete mod;
+    } else {
+        DeleteFileA(cache_path.c_str());
     }
 
     std::string ocl_text;
@@ -1851,14 +2072,23 @@ A770_PTX_API int a770_ptx_compile_single_entry(
     mod->ocl_source = std::move(ocl_text);
     mod->kernels = std::move(kernels);
     mod->globals = std::move(sliced_globals);
+    mod->cache_path = cache_path;
 
-    a770::save_cache_entry(cache_path, *mod);
+    (void)a770::save_cache_entry(cache_path, *mod);
     A770_TRACE("PTX single-entry cache SAVE: '%s' %s (%zu bytes, sliced %zu/%zu, spirv=%d, globals=%zu)",
                entry_name, cache_key.substr(0, 12).c_str(),
                mod->binary.size(), sliced_ptx.size(), ptx_len, mod->is_spirv, mod->globals.size());
 
     *out_mod = mod;
     return 0;
+}
+
+A770_PTX_API int a770_ptx_compile_single_entry(
+    const char* ptx_text, size_t ptx_len, const char* entry_name, const char* device_name,
+    const char* extra_options, a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size)
+{
+    return a770_ptx_compile_single_entry_ex(ptx_text, ptx_len, entry_name, device_name,
+                                            extra_options, out_mod, err_buf, err_buf_size, 0);
 }
 
 A770_PTX_API int a770_ptx_extract_globals(

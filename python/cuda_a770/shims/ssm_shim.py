@@ -1368,6 +1368,37 @@ def fused_recurrent_gated_delta_rule(
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Recurrent Gated Delta Rule matching ``fla.ops.gated_delta_rule``."""
     orig_dtype = q.dtype
+    if (
+        cu_seqlens is None
+        and q.dtype == torch.float32 and k.dtype == torch.float32 and v.dtype == torch.float32
+        and g.dtype == torch.float32 and beta.dtype == torch.float32
+        and not any(t.requires_grad for t in (q, k, v, g, beta))
+        and (initial_state is None or not initial_state.requires_grad)
+        and q.device.type == "xpu"
+        and q.ndim == 4 and k.ndim == 4 and v.ndim == 4
+        and (g.ndim == 3 or (g.ndim == 4 and g.shape[-1] == 1))
+        and (beta.ndim == 3 or (beta.ndim == 4 and beta.shape[-1] == 1))
+    ):
+        try:
+            from . import esimd_l0 as _esimd_prep
+            prep5 = _esimd_prep.try_gdn_prep_bthd_f32(
+                q, k, v, g, beta, scale, use_qk_l2norm_in_kernel, head_first,
+            )
+        except Exception:
+            prep5 = None
+        if prep5 is not None:
+            try:
+                init_prep = initial_state.to(device=q.device, dtype=torch.float32).contiguous() if initial_state is not None else None
+                pair = _esimd_prep.try_gdn_recurrent_f32(
+                    *prep5, initial_state=init_prep, output_final_state=output_final_state,
+                )
+            except Exception:
+                pair = None
+            if pair is not None:
+                return _from_head_first(pair[0].to(orig_dtype), head_first), pair[1]
+            out, fs = _recurrent_gdr_single(*prep5, initial_state, output_final_state)
+            return _from_head_first(out.to(orig_dtype), head_first), fs
+
     qh, kh, vh, gh, bh, _ = _gdr_prep_inputs(
         q, k, v, g, beta, scale, use_qk_l2norm_in_kernel, head_first
     )

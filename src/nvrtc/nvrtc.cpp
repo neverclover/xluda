@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "cuda_a770/a770_log.h"
+#include "cuda_a770/bounded_lru.h"
 #include "cuda_a770/a770_ptx_abi.h"
 
 #include "clang_cuda_headers_embed.h"
@@ -1648,8 +1649,15 @@ bool try_compile_nvrtc_source_clang(
     std::string backend_env = lower_copy(get_env_string("CUDA_A770_NVRTC_BACKEND"));
     if (backend_env == "legacy") return false;
 
+    std::string arch_digits, std_flag;
+    std::vector<std::string> inc_dirs, defs;
+    parse_nvrtc_options_for_clang(numOptions, options, arch_digits, std_flag, inc_dirs, defs);
+
+    std::vector<std::string> compilers;
+    collect_clang_compilers(compilers);
+
     std::string key_material;
-    key_material.reserve(src.size() + 512);
+    key_material.reserve(src.size() + 1024);
     key_material.append(src);
     key_material.push_back('\0');
     std::vector<std::string> hkeys;
@@ -1668,20 +1676,34 @@ bool try_compile_nvrtc_source_clang(
         }
         key_material.push_back('\0');
     }
+    key_material.append("arch_digits\0", 12);
+    key_material.append(arch_digits);
+    key_material.push_back('\0');
+    key_material.append(std_flag);
+    key_material.push_back('\0');
+    {
+        std::vector<std::string> sorted_compilers = compilers;
+        std::sort(sorted_compilers.begin(), sorted_compilers.end());
+        sorted_compilers.erase(std::unique(sorted_compilers.begin(), sorted_compilers.end()), sorted_compilers.end());
+        for (const auto& cp : sorted_compilers) {
+            key_material.append(cp);
+            key_material.push_back('\0');
+        }
+    }
     char key_hex[40];
     std::snprintf(key_hex, sizeof(key_hex), "%016llx%016llx",
                   static_cast<unsigned long long>(fnv1a64(key_material, 14695981039346656037ull)),
                   static_cast<unsigned long long>(fnv1a64(key_material, 0x9e3779b97f4a7c15ull)));
 
     static std::mutex cache_mtx;
-    static std::unordered_map<std::string, std::string> ptx_cache;
+    static a770::BoundedLru<std::string, std::string> ptx_cache(256, 64);
     static std::string last_compiler;
     static std::string last_sdk_include;
     {
         std::lock_guard<std::mutex> lock(cache_mtx);
-        auto it = ptx_cache.find(key_hex);
-        if (it != ptx_cache.end()) {
-            out_ptx = it->second;
+        std::string cached_ptx;
+        if (ptx_cache.try_get(key_hex, &cached_ptx)) {
+            out_ptx = std::move(cached_ptx);
             return true;
         }
     }
@@ -1692,8 +1714,6 @@ bool try_compile_nvrtc_source_clang(
         return false;
     }
 
-    std::vector<std::string> compilers;
-    collect_clang_compilers(compilers);
     std::vector<CudaSdkCandidate> sdks;
     collect_cuda_sdk_candidates(numOptions, options, sdks);
     if (compilers.empty() || sdks.empty()) {
@@ -1721,10 +1741,6 @@ bool try_compile_nvrtc_source_clang(
             }
         }
     }
-
-    std::string arch_digits, std_flag;
-    std::vector<std::string> inc_dirs, defs;
-    parse_nvrtc_options_for_clang(numOptions, options, arch_digits, std_flag, inc_dirs, defs);
 
     char temp_buf[MAX_PATH * 2] = {0};
     if (GetTempPathA(MAX_PATH * 2, temp_buf) == 0) return false;
@@ -1825,8 +1841,7 @@ bool try_compile_nvrtc_source_clang(
                 cleanup();
                 {
                     std::lock_guard<std::mutex> lock(cache_mtx);
-                    if (ptx_cache.size() >= 256) ptx_cache.clear();
-                    ptx_cache[key_hex] = ptx;
+                    ptx_cache.put(key_hex, ptx);
                     last_compiler = comp;
                     last_sdk_include = sdk.include_dir;
                 }

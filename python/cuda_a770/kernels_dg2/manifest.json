@@ -277,6 +277,13 @@
       "source": "src/esimd_kernels",
       "entry_name": "_ZTS17gdn_recurrent_f32",
       "num_args": 12
+    },
+    "gdn_prep_bthd_f32.zebin": {
+      "sha256": "213b7b755908561d12ada83806e5fafcb39fdaca1ac1862cb2b0d0d9be0f2ff9",
+      "bytes": 19744,
+      "source": "src/esimd_kernels",
+      "entry_name": "_ZTS20GdnPrepBthdF32Kernel",
+      "num_args": 19
     }
   },
   "custom_kernel_sources": "src/esimd_kernels (XLUDA custom ESIMD kernels: paged decode, activation/norm, opt BF16 GEMV & FP16 LayerNorm; math reference Aurex MIT, scripts/build_esimd_kernels.py)"

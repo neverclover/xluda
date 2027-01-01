@@ -966,11 +966,24 @@ static inline void a770_mma_m16n8k32_s8(
 static inline int vprintf(ulong fmt, ulong args) {
     (void)fmt; (void)args; return 0;
 }
+__global ulong a770_trap_slot_addr_7e3 = 0ul;
+static inline void a770_trap_signal_7e3(int code) {
+    ulong addr = a770_trap_slot_addr_7e3;
+    if (addr != 0ul) {
+        volatile __global atomic_int* p = (volatile __global atomic_int*)(uintptr_t)addr;
+        int expected = 0;
+        int desired = (code != 0) ? code : 1;
+        (void)atomic_compare_exchange_strong_explicit(p, &expected, desired,
+            memory_order_release, memory_order_relaxed, memory_scope_all_svm_devices);
+    }
+}
 static inline void __assertfail(ulong msg, ulong file, uint line, ulong fn, ulong char_size) {
     (void)msg; (void)file; (void)line; (void)fn; (void)char_size;
+    a770_trap_signal_7e3(710);
 }
 static inline void __assert_fail(ulong msg, ulong file, uint line, ulong fn) {
     (void)msg; (void)file; (void)line; (void)fn;
+    a770_trap_signal_7e3(710);
 }
 static inline ulong malloc(ulong n) { (void)n; return 0ul; }
 static inline void free(ulong p) { (void)p; }
@@ -1421,7 +1434,8 @@ static std::string sanitize_ident(const std::string& raw) {
         "typedef", "sizeof", "alignof", "bool", "true", "false", "min", "max",
         "abs", "sin", "cos", "tan", "sqrt", "rsqrt", "fma", "mad", "clamp",
         "select", "dot", "cross", "normalize", "length", "distance", "main",
-        "out", "in", "data", "ptr", "src", "dst", "val", "mask", "lane", "id"
+        "out", "in", "data", "ptr", "src", "dst", "val", "mask", "lane", "id",
+        "a770_trap_slot_addr_7e3", "a770_trap_signal_7e3"
     };
     if (kKw.count(out)) out = "_v_" + out;
     return out;
@@ -2909,6 +2923,7 @@ struct FuncContext {
         }
         if (op == "trap") {
             open_pred();
+            emit_line("a770_trap_signal_7e3(1);");
             if (fn->is_entry || fn->ret_params.empty()) emit_line("return;");
             else emit_line("return _ret_val;");
             close_pred();
@@ -3074,6 +3089,10 @@ struct FuncContext {
             }
             cs << ");";
             emit_line(cs.str());
+            if (fn_sym == "__assertfail" || fn_sym == "__assert_fail") {
+                if (fn->is_entry || fn->ret_params.empty()) emit_line("return;");
+                else emit_line("return _ret_val;");
+            }
             close_pred();
             return;
         }

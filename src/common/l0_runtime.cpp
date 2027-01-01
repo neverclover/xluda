@@ -24,6 +24,9 @@
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
 #include "cuda_a770/cuda_types.h"
+#include "cuda_a770/trap_state.h"
+#include "cuda_a770/bounded_lru.h"
+#include "cuda_a770/module_load_retry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +38,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <new>
 #include <shared_mutex>
 #include <string>
@@ -550,6 +555,7 @@ struct a770_module_s {
     int device_index = 0;
     ze_module_handle_t ze_mod = nullptr;
     std::atomic<bool> has_indirect_globals{false};
+    std::atomic<bool> has_trap_slot{false};
 };
 
 struct a770_kernel_s {
@@ -689,6 +695,12 @@ struct DeviceState {
     std::vector<a770_stream_s*> owned_streams;
     std::mutex pools_mu;
     std::vector<a770_mempool_s*> owned_pools;
+
+    std::mutex trap_mu;
+    a770::TrapStateCore trap_core{710, false};
+    void* trap_usm = nullptr;
+    ze_command_queue_handle_t trap_cq = nullptr;
+    ze_command_list_handle_t trap_cl = nullptr;
 
     std::unique_ptr<sycl::device>& ensure_sycl_device_locked() {
         if (!sycl_dev) {
@@ -1499,6 +1511,14 @@ struct Runtime {
         dev->live_host_usm_count.store(0, std::memory_order_relaxed);
         dev->live_shared_usm_count.store(0, std::memory_order_relaxed);
 
+        {
+            std::lock_guard<std::mutex> lk(dev->trap_mu);
+            if (dev->trap_usm) {
+                *reinterpret_cast<volatile int32_t*>(dev->trap_usm) = 0;
+            }
+            dev->trap_core.reset_context();
+        }
+
         // Clean up VMM mappings/handles belonging to this device
         {
             std::lock_guard<std::mutex> lk(vmm_mu);
@@ -1568,6 +1588,13 @@ struct Runtime {
             {
                 std::lock_guard<std::mutex> lk(dev.sycl_mu);
                 dev.sycl_ctx.reset();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(dev.trap_mu);
+                if (dev.trap_cl) { zeCommandListDestroy(dev.trap_cl); dev.trap_cl = nullptr; }
+                if (dev.trap_cq) { zeCommandQueueDestroy(dev.trap_cq); dev.trap_cq = nullptr; }
+                if (dev.trap_usm && dev.ze_ctx) { zeMemFree(dev.ze_ctx, dev.trap_usm); dev.trap_usm = nullptr; }
             }
 
             // 5. Destroy ze_context (release low-VA VMM mappings & physical handles first)
@@ -1679,10 +1706,93 @@ inline bool arg_cache_disabled() {
     return cached != 0;
 }
 
+static bool ensure_trap_resources_locked(DeviceState* dev) {
+    if (dev->trap_usm && dev->trap_cq && dev->trap_cl) return true;
+    if (dev->trap_cl) { zeCommandListDestroy(dev->trap_cl); dev->trap_cl = nullptr; }
+    if (dev->trap_cq) { zeCommandQueueDestroy(dev->trap_cq); dev->trap_cq = nullptr; }
+    if (dev->trap_usm) { zeMemFree(dev->ze_ctx, dev->trap_usm); dev->trap_usm = nullptr; }
+    if (!dev->ze_ctx || !dev->ze_device) return false;
+
+    ze_device_mem_alloc_desc_t ddesc = {};
+    ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+    ze_host_mem_alloc_desc_t hdesc = {};
+    hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+    void* ptr = nullptr;
+    if (zeMemAllocShared(dev->ze_ctx, &ddesc, &hdesc, 64, 64, dev->ze_device, &ptr) != ZE_RESULT_SUCCESS || !ptr) {
+        return false;
+    }
+    std::memset(ptr, 0, 64);
+
+    ze_command_queue_desc_t qdesc = {};
+    qdesc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qdesc.ordinal = dev->compute_ordinal;
+    qdesc.index = 0;
+    qdesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qdesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    ze_command_queue_handle_t cq = nullptr;
+    if (zeCommandQueueCreate(dev->ze_ctx, dev->ze_device, &qdesc, &cq) != ZE_RESULT_SUCCESS || !cq) {
+        zeMemFree(dev->ze_ctx, ptr);
+        return false;
+    }
+
+    ze_command_list_desc_t ldesc = {};
+    ldesc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    ldesc.commandQueueGroupOrdinal = dev->compute_ordinal;
+    ldesc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreate(dev->ze_ctx, dev->ze_device, &ldesc, &cl) != ZE_RESULT_SUCCESS || !cl) {
+        zeCommandQueueDestroy(cq);
+        zeMemFree(dev->ze_ctx, ptr);
+        return false;
+    }
+    dev->trap_usm = ptr;
+    dev->trap_cq = cq;
+    dev->trap_cl = cl;
+    return true;
+}
+
+static ze_result_t trap_sync_copy_locked(DeviceState* dev, void* dst, const void* src, size_t bytes) {
+    if (!dev->trap_cl || !dev->trap_cq) return ZE_RESULT_ERROR_UNINITIALIZED;
+    ze_result_t r = zeCommandListReset(dev->trap_cl);
+    if (r == ZE_RESULT_SUCCESS) r = zeCommandListAppendMemoryCopy(dev->trap_cl, dst, src, bytes, nullptr, 0, nullptr);
+    if (r == ZE_RESULT_SUCCESS) r = zeCommandListClose(dev->trap_cl);
+    if (r == ZE_RESULT_SUCCESS) {
+        ze_command_list_handle_t list = dev->trap_cl;
+        r = zeCommandQueueExecuteCommandLists(dev->trap_cq, 1, &list, nullptr);
+    }
+    if (r == ZE_RESULT_SUCCESS) r = zeCommandQueueSynchronize(dev->trap_cq, UINT64_MAX);
+    return r;
+}
+
+static void try_bind_trap_slot(DeviceState* dev, a770_module_t mod, ze_module_handle_t hmod) {
+    size_t gsz = 0;
+    void* gptr = nullptr;
+    ze_result_t r = zeModuleGetGlobalPointer(hmod, "a770_trap_slot_addr_7e3", &gsz, &gptr);
+    if (r != ZE_RESULT_SUCCESS) return;
+    if (!gptr || gsz != sizeof(uint64_t)) return;
+
+    std::lock_guard<std::mutex> lk(dev->trap_mu);
+    if (!ensure_trap_resources_locked(dev)) {
+        A770_WARN("trap USM/queue setup failed on device %d; trap slot left unbound", dev->index);
+        return;
+    }
+    uint64_t* stage = reinterpret_cast<uint64_t*>(static_cast<char*>(dev->trap_usm) + 32);
+    *stage = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev->trap_usm));
+    r = trap_sync_copy_locked(dev, gptr, stage, sizeof(uint64_t));
+    if (r == ZE_RESULT_SUCCESS) {
+        mod->has_trap_slot.store(true, std::memory_order_release);
+        mod->has_indirect_globals.store(true, std::memory_order_release);
+        dev->trap_core.observe_device_flag(0);
+    } else {
+        A770_WARN("trap slot bind copy failed (0x%x) on device %d", (unsigned)r, dev->index);
+    }
+}
+
 inline uint32_t compute_desired_indirect_flags(const DeviceState* dev, const a770_module_s* mod) {
     const uint32_t kAll = ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
                           ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
                           ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+    if (mod && mod->has_trap_slot.load(std::memory_order_acquire)) return kAll;
     int mode = force_indirect_access_mode();
     if (mode == 1) return kAll;
 
@@ -3571,9 +3681,10 @@ A770_CORE_API int a770_event_elapsed_ms(a770_event_t start, a770_event_t end, fl
 }
 
 /* Modules & Kernel Launch */
-A770_CORE_API int a770_module_create_from_binary(int device_index, const void* data, size_t size,
-                                                 int is_spirv, const char* build_flags,
-                                                 a770_module_t* out_mod) {
+A770_CORE_API int a770_module_create_from_binary_ex(int device_index, const void* data, size_t size,
+                                                      int is_spirv, const char* build_flags,
+                                                      uint32_t* out_raw_ze_result, a770_module_t* out_mod) {
+    if (out_raw_ze_result) *out_raw_ze_result = 0xFFFFFFFFu;
     if (!data || size == 0 || !out_mod) return CUDA_ERROR_INVALID_VALUE;
     *out_mod = nullptr;
     auto& rt = Runtime::instance();
@@ -3592,6 +3703,7 @@ A770_CORE_API int a770_module_create_from_binary(int device_index, const void* d
     ze_module_handle_t hmod = nullptr;
     ze_module_build_log_handle_t hlog = nullptr;
     ze_result_t res = zeModuleCreate(dev->ze_ctx, dev->ze_device, &mdesc, &hmod, &hlog);
+    if (out_raw_ze_result) *out_raw_ze_result = static_cast<uint32_t>(res);
     if (res != ZE_RESULT_SUCCESS) {
         if (hlog) {
             size_t log_sz = 0;
@@ -3612,8 +3724,15 @@ A770_CORE_API int a770_module_create_from_binary(int device_index, const void* d
     auto* mod = new a770_module_s();
     mod->device_index = dev->index;
     mod->ze_mod = hmod;
+    try_bind_trap_slot(dev, mod, hmod);
     *out_mod = mod;
     return CUDA_SUCCESS;
+}
+
+A770_CORE_API int a770_module_create_from_binary(int device_index, const void* data, size_t size,
+                                                 int is_spirv, const char* build_flags,
+                                                 a770_module_t* out_mod) {
+    return a770_module_create_from_binary_ex(device_index, data, size, is_spirv, build_flags, nullptr, out_mod);
 }
 
 A770_CORE_API int a770_module_destroy(a770_module_t mod) {
@@ -4133,6 +4252,239 @@ A770_CORE_API void a770_unregister_stream_alias(void* external_handle) {
     g_stream_aliases.erase(external_handle);
     g_stream_alias_count.store(g_stream_aliases.size(), std::memory_order_release);
     g_stream_alias_epoch.fetch_add(1, std::memory_order_release);
+}
+
+
+A770_CORE_API int a770_get_trap_status(int device_index, uint64_t* out_reset_epoch) {
+    if (out_reset_epoch) *out_reset_epoch = 0;
+    Runtime& rt = Runtime::instance();
+    if (!rt.initialized.load(std::memory_order_acquire)) return 0;
+    DeviceState* dev = rt.get_device(device_index >= 0 ? device_index : rt.current_device_index());
+    if (!dev) return 0;
+    std::lock_guard<std::mutex> lk(dev->trap_mu);
+    int64_t raw = dev->trap_usm ? static_cast<int64_t>(*reinterpret_cast<volatile int32_t*>(dev->trap_usm)) : 0;
+    dev->trap_core.observe_device_flag(raw);
+    if (out_reset_epoch) *out_reset_epoch = dev->trap_core.reset_epoch();
+    return static_cast<int>(dev->trap_core.sync(0));
+}
+
+A770_CORE_API int a770_driver_fingerprint(int device_index, char* out_buf, size_t buf_cap) {
+    if (!out_buf || buf_cap == 0) return 1;
+    out_buf[0] = '\0';
+    Runtime& rt = Runtime::instance();
+    if (!rt.initialized.load(std::memory_order_acquire)) return 2;
+    DeviceState* dev = rt.get_device(device_index >= 0 ? device_index : 0);
+    if (!dev) return 2;
+    const unsigned char* u = reinterpret_cast<const unsigned char*>(dev->info.uuid);
+    int n = std::snprintf(out_buf, buf_cap, "0x%08x-%02x%02x%02x%02x%02x%02x%02x%02x",
+                          (unsigned)dev->info.driver_version,
+                          u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+    return (n > 0 && static_cast<size_t>(n) < buf_cap) ? 0 : 3;
+}
+
+static a770::BoundedLru<std::string, std::string>* ih_lru(void* h) {
+    return reinterpret_cast<a770::BoundedLru<std::string, std::string>*>(h);
+}
+static a770::TrapStateCore* ih_trap(void* h) {
+    return reinterpret_cast<a770::TrapStateCore*>(h);
+}
+static bool ih_copy_cstr(char* dst, size_t cap, const std::string& s) {
+    if (s.size() >= cap) return false;
+    if (s.size()) std::memcpy(dst, s.data(), s.size());
+    dst[s.size()] = '\0';
+    return true;
+}
+
+A770_CORE_API int a770_test_trap_create(int64_t code, int32_t clear_on_sync, void** out_handle) {
+    if (!out_handle) return 1;
+    *out_handle = nullptr;
+    try {
+        *out_handle = new a770::TrapStateCore(code, clear_on_sync != 0);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+A770_CORE_API void a770_test_trap_destroy(void* h) { delete ih_trap(h); }
+A770_CORE_API int a770_test_trap_inject(void* h, int64_t code, int64_t tid, int32_t* out_won) {
+    if (!h || !out_won) return 1;
+    try {
+        *out_won = ih_trap(h)->device_trap(code, tid) ? 1 : 0;
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+A770_CORE_API int a770_test_trap_sync(void* h, int64_t tid, int64_t* out) {
+    if (!h || !out) return 1;
+    *out = ih_trap(h)->sync(tid);
+    return 0;
+}
+A770_CORE_API int a770_test_trap_get_last_error(void* h, int64_t tid, int64_t* out) {
+    if (!h || !out) return 1;
+    *out = ih_trap(h)->get_last_error(tid);
+    return 0;
+}
+A770_CORE_API int a770_test_trap_peek_last_error(void* h, int64_t tid, int64_t* out) {
+    if (!h || !out) return 1;
+    *out = ih_trap(h)->peek_last_error(tid);
+    return 0;
+}
+A770_CORE_API int a770_test_trap_set_last_error(void* h, int64_t code, int64_t tid) {
+    if (!h) return 1;
+    ih_trap(h)->set_last_error(code, tid);
+    return 0;
+}
+A770_CORE_API int a770_test_trap_reset(void* h) {
+    if (!h) return 1;
+    ih_trap(h)->reset_context();
+    return 0;
+}
+A770_CORE_API int a770_test_trap_snapshot(void* h, a770_trap_test_snapshot_t* out) {
+    if (!h || !out) return 1;
+    auto s = ih_trap(h)->snapshot();
+    std::memset(out, 0, sizeof(*out));
+    out->trap_flag = s.trap_flag;
+    out->trap_return_code = s.trap_return_code;
+    out->clear_on_sync = s.clear_on_sync ? 1 : 0;
+    out->trap_event_count = s.trap_event_count;
+    out->context_reset_count = s.context_reset_count;
+    out->sync_calls_count = s.sync_calls_count;
+    size_t n = s.thread_last_errors.size();
+    if (n > 256) return 2;
+    out->slot_count = static_cast<int32_t>(n);
+    for (size_t i = 0; i < n; ++i) {
+        out->slot_tids[i] = s.thread_last_errors[i].first;
+        out->slot_vals[i] = s.thread_last_errors[i].second;
+    }
+    return 0;
+}
+
+A770_CORE_API int a770_test_lru_create(uint32_t capacity, uint32_t evict_count, void** out_handle) {
+    if (!out_handle) return 1;
+    *out_handle = nullptr;
+    try {
+        *out_handle = reinterpret_cast<void*>(new a770::BoundedLru<std::string, std::string>(capacity, evict_count));
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+A770_CORE_API void a770_test_lru_destroy(void* h) { delete ih_lru(h); }
+A770_CORE_API int a770_test_lru_contains(void* h, const char* key, int32_t* out_present) {
+    if (!h || !key || !out_present) return 1;
+    *out_present = ih_lru(h)->contains(key) ? 1 : 0;
+    return 0;
+}
+A770_CORE_API int a770_test_lru_get(void* h, const char* key, int32_t* out_found, char* out_val, size_t cap, size_t* out_len) {
+    if (!h || !key || !out_found || !out_len) return 1;
+    *out_found = 0;
+    *out_len = 0;
+    std::string val;
+    if (!ih_lru(h)->try_get(key, &val)) return 0;
+    *out_found = 1;
+    *out_len = val.size();
+    if (!out_val || cap <= val.size()) return 2;
+    std::memcpy(out_val, val.data(), val.size());
+    out_val[val.size()] = '\0';
+    return 0;
+}
+A770_CORE_API int a770_test_lru_put(void* h, const char* key, const char* val) {
+    if (!h || !key || !val) return 1;
+    ih_lru(h)->put(std::string(key), std::string(val));
+    return 0;
+}
+A770_CORE_API int a770_test_lru_clear(void* h) {
+    if (!h) return 1;
+    ih_lru(h)->clear();
+    return 0;
+}
+A770_CORE_API int a770_test_lru_stats(void* h, a770_lru_stats_t* out) {
+    if (!h || !out) return 1;
+    auto s = ih_lru(h)->stats();
+    out->hits = s.hits; out->misses = s.misses; out->puts = s.puts;
+    out->evictions_events = s.evictions_events; out->evicted_entries = s.evicted_entries;
+    out->size = s.size; out->capacity = s.capacity; out->evict_count = s.evict_count;
+    return 0;
+}
+A770_CORE_API int a770_test_lru_key_at(void* h, uint32_t idx_mru, char* out_key, size_t cap, size_t* out_len) {
+    if (!h || !out_key || !out_len) return 1;
+    std::string k;
+    if (!ih_lru(h)->key_at_mru(idx_mru, k)) return 1;
+    *out_len = k.size();
+    if (cap <= k.size()) return 2;
+    std::memcpy(out_key, k.data(), k.size());
+    out_key[k.size()] = '\0';
+    return 0;
+}
+
+A770_CORE_API int a770_test_run_retry_trace(const a770_test_retry_cfg_t* cfg, a770_test_retry_out_t* out) {
+    if (!cfg || !out || !cfg->cache_key) return 1;
+    std::memset(out, 0, sizeof(*out));
+    if (cfg->n_compile_outputs < 0 || cfg->n_loader_steps < 0 || cfg->n_recoverable < 0 ||
+        cfg->n_other_entries > 16 || cfg->n_compile_outputs > 64 || cfg->n_loader_steps > 16) {
+        return 1;
+    }
+    std::map<std::string, std::string> cache;
+    const std::string key(cfg->cache_key);
+    if (cfg->has_initial_key) {
+        if (!cfg->initial_value) return 1;
+        cache[key] = std::string(cfg->initial_value);
+    }
+    for (uint32_t i = 0; i < cfg->n_other_entries; ++i) {
+        if (!cfg->other_keys[i] || !cfg->other_vals[i]) return 1;
+        cache[cfg->other_keys[i]] = cfg->other_vals[i];
+    }
+    std::vector<std::string> comp;
+    for (int32_t i = 0; i < cfg->n_compile_outputs; ++i) {
+        if (!cfg->compile_outputs[i]) return 1;
+        comp.emplace_back(cfg->compile_outputs[i]);
+    }
+    std::set<int64_t> rec;
+    for (int32_t i = 0; i < cfg->n_recoverable; ++i) rec.insert(cfg->recoverable_codes[i]);
+    size_t comp_idx = 0, script_idx = 0;
+    std::vector<std::string> received;
+    int loader_calls = 0, compile_calls = 0;
+    bool cache_hit = false, ok_flag = true, has_err = false;
+    int64_t err_code = 0;
+    auto compile_fn = [&]() -> std::string {
+        if (comp_idx >= comp.size()) throw std::runtime_error("compile_outputs exhausted");
+        return comp[comp_idx++];
+    };
+    auto loader_fn = [&](const std::string& image) -> std::optional<std::string> {
+        received.push_back(image);
+        size_t idx = script_idx++;
+        if (idx >= static_cast<size_t>(cfg->n_loader_steps)) throw std::runtime_error("loader_script exhausted");
+        if (cfg->loader_is_err[idx]) throw a770::ModuleLoadError(cfg->loader_codes[idx]);
+        return std::string("HANDLE_OK");
+    };
+    try {
+        (void)a770::run_module_load_with_retry<std::string, std::string>(
+            cache, key, compile_fn, loader_fn, rec, loader_calls, compile_calls, &cache_hit);
+    } catch (const a770::ModuleLoadError& e) {
+        ok_flag = false; has_err = true; err_code = e.code;
+    } catch (...) {
+        return 2;
+    }
+    out->ok = ok_flag ? 1 : 0;
+    out->cache_hit_initial = cache_hit ? 1 : 0;
+    out->attempts_loader_calls = loader_calls;
+    out->compile_calls = compile_calls;
+    out->has_error_code = has_err ? 1 : 0;
+    out->error_code = err_code;
+    if (received.size() > 16 || cache.size() > 16) return 3;
+    out->n_received = static_cast<uint32_t>(received.size());
+    for (size_t i = 0; i < received.size(); ++i) {
+        if (!ih_copy_cstr(out->received[i], 1024, received[i])) return 3;
+    }
+    out->n_final_entries = static_cast<uint32_t>(cache.size());
+    size_t j = 0;
+    for (const auto& kv : cache) {
+        if (!ih_copy_cstr(out->final_entries[j].key, 256, kv.first) ||
+            !ih_copy_cstr(out->final_entries[j].val, 1024, kv.second)) return 3;
+        ++j;
+    }
+    return 0;
 }
 
 } // extern "C"

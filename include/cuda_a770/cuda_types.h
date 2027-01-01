@@ -297,6 +297,7 @@ enum {
     CUDA_ERROR_LAUNCH_FAILED = 719,
     CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_SYSTEM_NOT_READY = 803,
+    CUDA_ERROR_ASSERT = 710,
     CUDA_ERROR_UNKNOWN = 999
 };
 
@@ -319,6 +320,7 @@ enum {
     cudaErrorLaunchOutOfResources = 701,
     cudaErrorLaunchTimeout = 702,
     cudaErrorLaunchFailure = 719,
+    cudaErrorAssert = 710,
     cudaErrorNotSupported = 801,
     cudaErrorUnknown = 999
 };

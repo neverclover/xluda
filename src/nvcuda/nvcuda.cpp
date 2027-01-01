@@ -3,6 +3,7 @@
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_ptx_abi.h"
 #include "cuda_a770/a770_log.h"
+#include "cuda_a770/module_load_retry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,6 +14,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -888,6 +891,7 @@ CUresult map_core_err(int rc) {
         case CUDA_ERROR_LAUNCH_FAILED:
         case CUDA_ERROR_NOT_SUPPORTED:
         case CUDA_ERROR_SYSTEM_NOT_READY:
+        case CUDA_ERROR_ASSERT:
             return static_cast<CUresult>(rc);
         default:
             return CUDA_ERROR_UNKNOWN;
@@ -987,6 +991,95 @@ static bool is_ocl_marker_text(const char* data, size_t size) {
            (size - i >= n2 && std::memcmp(data + i, m2, n2) == 0);
 }
 
+struct PtxImgForRetry {
+    a770_compiled_module_t m = nullptr;
+    bool empty() const { return m == nullptr; }
+};
+
+template <typename RawCompileFn>
+int nvcuda_compile_and_load_module_retry(int dev, RawCompileFn&& raw_compile, int compile_fail_rc,
+                                         a770_compiled_module_t* out_ptx, a770_module_t* out_core) {
+    if (!out_ptx || !out_core) return CUDA_ERROR_INVALID_VALUE;
+    *out_ptx = nullptr;
+    *out_core = nullptr;
+
+    std::vector<a770_compiled_module_t> created;
+    std::map<std::string, PtxImgForRetry> local_images;
+    const std::string local_key = "module";
+    const std::set<int64_t> recoverable_ze = {
+        static_cast<int64_t>(0x7800000Fu),
+        static_cast<int64_t>(0x70000004u),
+        static_cast<int64_t>(0x78000018u),
+        static_cast<int64_t>(0x78000002u),
+    };
+    int loader_calls = 0, compile_calls = 0;
+    bool cache_hit = false;
+
+    auto compile_fn = [&]() -> PtxImgForRetry {
+        const bool force = (compile_calls > 1);
+        char ebuf[1024] = {0};
+        a770_compiled_module_t m = nullptr;
+        int crc = raw_compile(force, &m, ebuf, sizeof(ebuf));
+        if (crc != 0 || !m) {
+            throw std::runtime_error("compile failed");
+        }
+        created.push_back(m);
+        return PtxImgForRetry{m};
+    };
+
+    auto loader_fn = [&](const PtxImgForRetry& img) -> std::optional<a770_module_t> {
+        const void* bin = nullptr;
+        size_t bsz = 0;
+        int is_spv = 0;
+        int grc = a770_compiled_get_binary(img.m, &bin, &bsz, &is_spv);
+        if (grc != 0 || !bin || bsz == 0) {
+            throw std::runtime_error("compiled module returned empty binary");
+        }
+        uint32_t raw_ze = 0xFFFFFFFFu;
+        a770_module_t core = nullptr;
+        int mrc = a770_module_create_from_binary_ex(dev, bin, bsz, is_spv, nullptr, &raw_ze, &core);
+        if (mrc == 0 && core) {
+            return std::optional<a770_module_t>(core);
+        }
+        if (core) a770_module_destroy(core);
+        throw a770::ModuleLoadError(static_cast<int64_t>(raw_ze));
+    };
+
+    auto destroy_non_winner_ptx = [&](a770_compiled_module_t keep) {
+        for (size_t i = 0; i < created.size(); ++i) {
+            if (created[i] && created[i] != keep) a770_compiled_destroy(created[i]);
+        }
+        created.clear();
+    };
+
+    try {
+        a770_module_t core = a770::run_module_load_with_retry<PtxImgForRetry, a770_module_t>(
+            local_images, local_key, compile_fn, loader_fn, recoverable_ze, loader_calls, compile_calls, &cache_hit);
+        a770_compiled_module_t winner = nullptr;
+        auto it = local_images.find(local_key);
+        if (it != local_images.end()) winner = it->second.m;
+        if (!core || !winner) {
+            if (core) a770_module_destroy(core);
+            destroy_non_winner_ptx(nullptr);
+            return compile_fail_rc;
+        }
+        destroy_non_winner_ptx(winner);
+        *out_ptx = winner;
+        *out_core = core;
+        return CUDA_SUCCESS;
+    } catch (const a770::ModuleLoadError& e) {
+        A770_WARN("zeModuleCreate failed after selective cache retry (raw ze_result=0x%llx, loader_calls=%d)",
+                  (unsigned long long)e.code, loader_calls);
+        if (loader_calls < 2) A770_WARN("module load failed without retry on non-recoverable raw code");
+        destroy_non_winner_ptx(nullptr);
+        return CUDA_ERROR_INVALID_IMAGE;
+    } catch (...) {
+        destroy_non_winner_ptx(nullptr);
+        return compile_fail_rc;
+    }
+}
+
+/* Module loading from PTX / fatbin / ELF */
 CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule* out_mod) {
     if (!data || size == 0 || !out_mod) return CUDA_ERROR_INVALID_VALUE;
     if (!is_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
@@ -1032,27 +1125,18 @@ CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule
 
     const char* ocloc_dev = a770_get_ocloc_device_name(dev);
     a770_compiled_module_t ptx_mod = nullptr;
-    int rc = a770_ptx_compile_image(data, size, ocloc_dev ? ocloc_dev : "dg2", 0, nullptr, &ptx_mod, err_buf, sizeof(err_buf));
-    if (rc != 0 || !ptx_mod) {
-        A770_WARN("a770_ptx_compile_image failed (rc=%d, size=%zu): %s", rc, size, err_buf);
-        return CUDA_ERROR_NO_BINARY_FOR_GPU;
-    }
-
-    const void* bin_data = nullptr;
-    size_t bin_size = 0;
-    int is_spirv = 0;
-    rc = a770_compiled_get_binary(ptx_mod, &bin_data, &bin_size, &is_spirv);
-    if (rc != 0 || !bin_data || bin_size == 0) {
-        a770_compiled_destroy(ptx_mod);
-        return CUDA_ERROR_INVALID_IMAGE;
-    }
-
     a770_module_t core_mod = nullptr;
-    rc = a770_module_create_from_binary(dev, bin_data, bin_size, is_spirv, nullptr, &core_mod);
-    if (rc != 0 || !core_mod) {
-        A770_WARN("a770_module_create_from_binary failed (rc=%d, bin_size=%zu, is_spirv=%d)", rc, bin_size, is_spirv);
-        a770_compiled_destroy(ptx_mod);
-        return CUDA_ERROR_INVALID_IMAGE;
+    int rc = nvcuda_compile_and_load_module_retry(
+        dev,
+        [&](bool force, a770_compiled_module_t* out_m, char* ebuf, size_t ecap) -> int {
+            return a770_ptx_compile_image_ex(data, size, ocloc_dev ? ocloc_dev : "dg2", 0, nullptr,
+                                             out_m, ebuf, ecap,
+                                             force ? A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE : 0);
+        },
+        CUDA_ERROR_NO_BINARY_FOR_GPU, &ptx_mod, &core_mod);
+    if (rc != 0) {
+        A770_WARN("module compile/create failed after retry policy (rc=%d, size=%zu)", rc, size);
+        return rc;
     }
 
     auto* mod = new NvcudaModule();
@@ -1065,6 +1149,8 @@ CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule
         g_modules.insert(mod);
     }
     *out_mod = mod;
+    size_t bin_size = 0;
+    { const void* _bd = nullptr; int _bi = 0; a770_compiled_get_binary(ptx_mod, &_bd, &bin_size, &_bi); }
     A770_TRACE("Module loaded (%p): dev=%d src=%zu bin=%zu cache_hit=%d kernels=%u",
                mod, dev, size, bin_size, a770_compiled_was_cache_hit(ptx_mod),
                a770_compiled_kernel_count(ptx_mod));
@@ -1756,6 +1842,7 @@ CUresult cuGetErrorString(CUresult error, const char** pStr) {
     case CUDA_ERROR_LAUNCH_FAILED: *pStr = "unspecified launch failure"; break;
     case CUDA_ERROR_NOT_SUPPORTED: *pStr = "operation not supported"; break;
     case CUDA_ERROR_SYSTEM_NOT_READY: *pStr = "system not yet initialized"; break;
+    case CUDA_ERROR_ASSERT: *pStr = "device-side assert triggered"; break;
     default: *pStr = "unknown error"; break;
     }
     return CUDA_SUCCESS;
@@ -1793,6 +1880,7 @@ CUresult cuGetErrorName(CUresult error, const char** pStr) {
     case CUDA_ERROR_LAUNCH_FAILED: *pStr = "CUDA_ERROR_LAUNCH_FAILED"; break;
     case CUDA_ERROR_NOT_SUPPORTED: *pStr = "CUDA_ERROR_NOT_SUPPORTED"; break;
     case CUDA_ERROR_SYSTEM_NOT_READY: *pStr = "CUDA_ERROR_SYSTEM_NOT_READY"; break;
+    case CUDA_ERROR_ASSERT: *pStr = "CUDA_ERROR_ASSERT"; break;
     default: *pStr = "CUDA_ERROR_UNKNOWN"; break;
     }
     return CUDA_SUCCESS;
@@ -2444,7 +2532,11 @@ CUresult cuCtxGetStreamPriorityRange(int* leastPriority, int* greatestPriority) 
 CUresult cuCtxSynchronize(void) {
     CUresult r = ensure_init();
     if (r != CUDA_SUCCESS) return r;
-    return map_core_err(a770_device_synchronize(current_device()));
+    CUresult sr = map_core_err(a770_device_synchronize(current_device()));
+    if (sr != CUDA_SUCCESS) return sr;
+    int tr = a770_get_trap_status(current_device(), nullptr);
+    if (tr != 0) return static_cast<CUresult>(tr);
+    return CUDA_SUCCESS;
 }
 
 CUresult cuCtxGetFlags(unsigned int* flags) {
@@ -4023,33 +4115,21 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
 
     const char* ocloc_dev = a770_get_ocloc_device_name(mod->device);
     a770_compiled_module_t sub_ptx_mod = nullptr;
-    char err_buf[4096]{};
-    int rc = a770_ptx_compile_single_entry(
-        mod->lazy_ptx_buf, mod->lazy_ptx_len, fn->name.c_str(),
-        ocloc_dev ? ocloc_dev : "dg2", nullptr,
-        &sub_ptx_mod, err_buf, sizeof(err_buf));
-    if (rc != 0 || !sub_ptx_mod) {
-        A770_WARN("ensure_lazy_func_compiled: compile failed for '%s' in mod %p (rc=%d): %s",
-                  fn->name.c_str(), static_cast<void*>(mod), rc, err_buf);
-        return CUDA_ERROR_INVALID_PTX;
-    }
-
-    const void* bin_data = nullptr;
-    size_t bin_size = 0;
-    int is_spirv = 0;
-    rc = a770_compiled_get_binary(sub_ptx_mod, &bin_data, &bin_size, &is_spirv);
-    if (rc != 0 || !bin_data || bin_size == 0) {
-        a770_compiled_destroy(sub_ptx_mod);
-        return CUDA_ERROR_INVALID_IMAGE;
-    }
-
     a770_module_t sub_core_mod = nullptr;
-    rc = a770_module_create_from_binary(mod->device, bin_data, bin_size, is_spirv, nullptr, &sub_core_mod);
-    if (rc != 0 || !sub_core_mod) {
-        A770_WARN("ensure_lazy_func_compiled: a770_module_create_from_binary failed for '%s' (rc=%d, bin=%zu)",
-                  fn->name.c_str(), rc, bin_size);
-        a770_compiled_destroy(sub_ptx_mod);
-        return CUDA_ERROR_INVALID_IMAGE;
+    char err_buf[4096]{};
+    int rc = nvcuda_compile_and_load_module_retry(
+        mod->device,
+        [&](bool force, a770_compiled_module_t* out_m, char* ebuf, size_t ecap) -> int {
+            return a770_ptx_compile_single_entry_ex(
+                mod->lazy_ptx_buf, mod->lazy_ptx_len, fn->name.c_str(),
+                ocloc_dev ? ocloc_dev : "dg2", nullptr, out_m, ebuf, ecap,
+                force ? A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE : 0);
+        },
+        CUDA_ERROR_INVALID_PTX, &sub_ptx_mod, &sub_core_mod);
+    if (rc != 0) {
+        A770_WARN("ensure_lazy_func_compiled: compile/create failed for '%s' (rc=%d)",
+                  fn->name.c_str(), rc);
+        return rc;
     }
 
     a770_kernel_t core_kernel = nullptr;
@@ -4081,6 +4161,8 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
     fn->synced_globals_gen = 0;
     fn->core_kernel = core_kernel;
     fn->compiled.store(true, std::memory_order_release);
+    size_t bin_size = 0;
+    { const void* _bd = nullptr; int _bi = 0; a770_compiled_get_binary(sub_ptx_mod, &_bd, &bin_size, &_bi); }
     A770_TRACE("Lazy kernel compiled (%p): mod=%p name='%s' bin=%zu cache_hit=%d",
                static_cast<void*>(fn), static_cast<void*>(mod), fn->name.c_str(),
                bin_size, a770_compiled_was_cache_hit(sub_ptx_mod));
@@ -4278,7 +4360,11 @@ CUresult cuStreamSynchronize(CUstream hStream) {
     a770_stream_t cs = resolve_core_stream(hStream);
     if (!cs) return CUDA_ERROR_INVALID_HANDLE;
     if (!cs) return CUDA_ERROR_INVALID_HANDLE;
-    return map_core_err(a770_stream_synchronize(cs));
+    CUresult sr = map_core_err(a770_stream_synchronize(cs));
+    if (sr != CUDA_SUCCESS) return sr;
+    int tr = a770_get_trap_status(current_device(), nullptr);
+    if (tr != 0) return static_cast<CUresult>(tr);
+    return CUDA_SUCCESS;
 }
 
 CUresult cuStreamQuery(CUstream hStream) {

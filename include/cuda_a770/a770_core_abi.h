@@ -222,6 +222,105 @@ A770_CORE_API int a770_stream_record_on_ring(
     a770_stream_t stream, uint32_t expected_cmds,
     a770_l0_record_fn fn, void* user_data);
 
+/* Extended module create exposing raw ze_result_t (out_raw_ze_result receives uint32_t of ze_result_t).
+ * Existing a770_module_create_from_binary delegates here with out_raw_ze_result = NULL.
+ */
+A770_CORE_API int a770_module_create_from_binary_ex(
+    int device_index, const void* data, size_t size, int is_spirv, const char* build_flags,
+    uint32_t* out_raw_ze_result, a770_module_t* out_mod);
+
+/* Trap status query (non-consuming; context-sticky flag read from shared USM).
+ * Returns trap_return_code (710) when a trap is latched/pending else 0. Does not init GPU if not initialized.
+ */
+A770_CORE_API int a770_get_trap_status(int device_index, uint64_t* out_reset_epoch);
+A770_CORE_API int a770_driver_fingerprint(int device_index, char* out_buf, size_t buf_cap);
+
+/* Deterministic differential test hooks (not part of CUDA public API). */
+typedef struct a770_trap_test_snapshot_s {
+    int64_t trap_flag;
+    int64_t trap_return_code;
+    int32_t clear_on_sync;
+    int32_t slot_count;
+    uint64_t trap_event_count;
+    uint64_t context_reset_count;
+    uint64_t sync_calls_count;
+    int64_t slot_tids[256];
+    int64_t slot_vals[256];
+} a770_trap_test_snapshot_t;
+
+typedef struct a770_lru_stats_s {
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t puts;
+    uint64_t evictions_events;
+    uint64_t evicted_entries;
+    uint64_t size;
+    uint64_t capacity;
+    uint64_t evict_count;
+} a770_lru_stats_t;
+
+typedef struct a770_test_kv_entry_s {
+    char key[256];
+    char val[1024];
+} a770_test_kv_entry_t;
+
+typedef struct a770_test_retry_cfg_s {
+    int32_t has_initial_key;
+    int32_t n_compile_outputs;
+    int32_t n_loader_steps;
+    int32_t n_recoverable;
+    uint32_t n_other_entries;
+    uint32_t reserved0;
+    const char* cache_key;
+    const char* initial_value;
+    const char* const* compile_outputs;
+    const int32_t* loader_is_err;
+    const int64_t* loader_codes;
+    const int64_t* recoverable_codes;
+    const char* const* other_keys;
+    const char* const* other_vals;
+} a770_test_retry_cfg_t;
+
+typedef struct a770_test_retry_out_s {
+    int32_t ok;
+    int32_t cache_hit_initial;
+    int32_t attempts_loader_calls;
+    int32_t compile_calls;
+    int32_t has_error_code;
+    int32_t reserved0;
+    int64_t error_code;
+    uint32_t n_received;
+    uint32_t n_final_entries;
+    char received[16][1024];
+    a770_test_kv_entry_t final_entries[16];
+} a770_test_retry_out_t;
+
+A770_CORE_API int a770_test_trap_create(int64_t trap_return_code, int32_t clear_on_sync, void** out_handle);
+A770_CORE_API void a770_test_trap_destroy(void* handle);
+A770_CORE_API int a770_test_trap_inject(void* handle, int64_t code, int64_t thread_id, int32_t* out_won);
+A770_CORE_API int a770_test_trap_sync(void* handle, int64_t thread_id, int64_t* out_ret);
+A770_CORE_API int a770_test_trap_get_last_error(void* handle, int64_t thread_id, int64_t* out_ret);
+A770_CORE_API int a770_test_trap_peek_last_error(void* handle, int64_t thread_id, int64_t* out_ret);
+A770_CORE_API int a770_test_trap_set_last_error(void* handle, int64_t code, int64_t thread_id);
+A770_CORE_API int a770_test_trap_reset(void* handle);
+A770_CORE_API int a770_test_trap_snapshot(void* handle, a770_trap_test_snapshot_t* out_snap);
+
+A770_CORE_API int a770_test_lru_create(uint32_t capacity, uint32_t evict_count, void** out_handle);
+A770_CORE_API void a770_test_lru_destroy(void* handle);
+A770_CORE_API int a770_test_lru_contains(void* handle, const char* key, int32_t* out_present);
+A770_CORE_API int a770_test_lru_get(void* handle, const char* key, int32_t* out_found, char* out_val, size_t cap, size_t* out_len);
+A770_CORE_API int a770_test_lru_put(void* handle, const char* key, const char* val);
+A770_CORE_API int a770_test_lru_clear(void* handle);
+A770_CORE_API int a770_test_lru_stats(void* handle, a770_lru_stats_t* out);
+A770_CORE_API int a770_test_lru_key_at(void* handle, uint32_t idx_mru, char* out_key, size_t cap, size_t* out_len);
+
+A770_CORE_API int a770_test_run_retry_trace(const a770_test_retry_cfg_t* cfg, a770_test_retry_out_t* out);
+
 #ifdef __cplusplus
+static_assert(sizeof(a770_trap_test_snapshot_t) == 4144, "trap snapshot ABI size");
+static_assert(offsetof(a770_trap_test_snapshot_t, slot_tids) == 48, "trap snapshot ABI offsets");
+static_assert(sizeof(a770_lru_stats_t) == 64, "lru stats ABI size");
+static_assert(sizeof(a770_test_retry_cfg_t) == 88, "retry cfg ABI size");
+static_assert(sizeof(a770_test_retry_out_t) == 36904, "retry out ABI size");
 }
 #endif

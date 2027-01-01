@@ -222,6 +222,7 @@ def main():
         ("gemm_skinny_f16_opt", "gemm_skinny_f16_opt.cpp", "gemm_skinny_f16_opt", 6),
         ("int8_dot_gemv_i32_opt", "int8_dot_gemv_i32_opt.cpp", "int8_dot_gemv_i32_opt", 5),
         ("gdn_recurrent_f32", "gdn_recurrent_f32.cpp", "gdn_recurrent_f32", 12),
+        ("gdn_prep_bthd_f32", "gdn_prep_bthd_f32.cpp", "gdn_prep_bthd_f32", 19),
     ]
     # LayerNorm opt shares one compiled .zebin across fixed-group-size bx bucket stems
     # (group size is bound on the native kernel handle via zeKernelSetGroupSize, not baked in .zebin).

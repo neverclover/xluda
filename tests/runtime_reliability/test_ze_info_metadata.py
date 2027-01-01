@@ -325,14 +325,14 @@ class Dg2IntegrationTests(unittest.TestCase):
         if any(size >= 2 * 1024**2 for size in sizes) or 3 * sum(sizes) > 15 * 1024**2:
             raise AssertionError("DG2 fixtures exceed the read budget")
         # Fixed from the initial DG2 survey. A failed extraction must not lower the floor.
-        cls.minimum_coverage = 43 / 43
+        cls.minimum_coverage = 44 / 44
         cls.blocks = {p.name: mod.extract_ze_info_texts(p.read_bytes()) for p in files}
         cls.manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["kernels"]
         cls.summaries = {p.name: mod.summarize_zebin(p) for p in files}
         cls.comparison = mod.compare_with_manifest(root)
 
     def test_entire_corpus(self):
-        self.assertEqual(len(self.summaries), 43)
+        self.assertEqual(len(self.summaries), 44)
         self.assertEqual(self.summaries.keys(), self.manifest.keys())
         for filename, report in self.summaries.items():
             with self.subTest(filename=filename):
@@ -369,15 +369,15 @@ class Dg2IntegrationTests(unittest.TestCase):
         self.assertEqual(self.summaries["rope_f16_q.zebin"]["kernels_found"], [
             "_ZTSN5aurex12_GLOBAL__N_118RopeF16QOnlyKernelE", "Intel_Symbol_Table_Void_Program",
         ])
-        self.assertEqual(sum(len(s["kernels_found"]) for s in self.summaries.values()), 49)
+        self.assertEqual(sum(len(s["kernels_found"]) for s in self.summaries.values()), 50)
         self.assertEqual(self.comparison, {
-            "manifest_count": 43, "with_metadata": 43,
+            "manifest_count": 44, "with_metadata": 44,
             "missing_metadata_stems": [], "extra_stems": [],
         })
 
     def test_extension_extraction_coverage(self):
         total = len(self.blocks)
-        self.assertEqual(total, 43)
+        self.assertEqual(total, 44)
         missing = [
             filename for filename, blocks in self.blocks.items()
             if not any(self.manifest[filename]["entry_name"] in text for text in blocks)

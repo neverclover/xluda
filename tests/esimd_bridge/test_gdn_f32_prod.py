@@ -1,6 +1,6 @@
-"""Production tests for promoted gdn_recurrent_f32 ESIMD stem (43 stems total) and ssm_shim wiring.
+"""Production tests for promoted gdn_recurrent_f32 ESIMD stem (44 stems total) and ssm_shim wiring.
 
-Covers manifest/_KERNEL_SPECS/audit consistency at 43, native spill=0/SLM/arg checks,
+Covers manifest/_KERNEL_SPECS/audit consistency at 44, native spill=0/SLM/arg checks,
 native vs forced Python L0 vs non-default stream parity vs independent FP32 reference,
 all h0/h_final flag combinations and state resume, negative guards, ssm_shim public
 fused_recurrent_gated_delta_rule fast path (non-grad) vs OFF parity and same-session ON/OFF
@@ -99,12 +99,12 @@ class GdnF32ProdTests(unittest.TestCase):
         return out, (state if store_hf else None)
 
     def test_01_specs_manifest_sha_and_audit_43(self):
-        self.assertEqual(len(es._KERNEL_SPECS), 43)
+        self.assertEqual(len(es._KERNEL_SPECS), 44)
         sp = es._KERNEL_SPECS[STEM]
         self.assertEqual((sp.bx, sp.sig), (64, "pppppppp" + "iiii"))
         mf = json.loads((KERNEL_DIR / "manifest.json").read_text(encoding="utf-8"))
         files = sorted(p.stem for p in KERNEL_DIR.glob("*.zebin"))
-        self.assertEqual(len(files), 43)
+        self.assertEqual(len(files), 44)
         self.assertEqual(sorted(k[:-6] for k in mf["kernels"]), files)
         self.assertEqual(sorted(es._KERNEL_SPECS), files)
         raw = (KERNEL_DIR / f"{STEM}.zebin").read_bytes()
@@ -113,7 +113,7 @@ class GdnF32ProdTests(unittest.TestCase):
         audit = _load("_gdn_prod_audit", ROOT / "scripts/audit_esimd_manifest.py")
         rep = audit.audit_kernel_dir(KERNEL_DIR, SHIMS / "esimd_l0.py")
         self.assertTrue(rep["ok"], rep["issues"])
-        self.assertEqual((rep["zebin_count"], rep["manifest_count"], rep["registered_count"], rep["unregistered_count"]), (43, 43, 43, 0))
+        self.assertEqual((rep["zebin_count"], rep["manifest_count"], rep["registered_count"], rep["unregistered_count"]), (44, 44, 44, 0))
 
     def test_02_native_handle_spill0_slm_and_num_args(self):
         (qh, kh, vh, gh, bh), h0 = self._prep_fp32(b=2, h=4, t=16, k=16, v=20, scale=0.25, seed=2)

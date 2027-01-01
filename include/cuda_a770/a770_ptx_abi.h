@@ -157,6 +157,31 @@ A770_PTX_API int a770_ptx_slice_single_entry(
     char* err_buf,
     size_t err_buf_size);
 
+/* Force-recompile / extended compile entries for selective cache-invalidation retry.
+ * A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE (1): skip all disk cache reads, delete stale entry before
+ * compiling, and atomically write fresh result on success; never alters ocloc -options.
+ * Legacy entry points delegate with flags = 0.
+ */
+#define A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE 1
+
+A770_PTX_API int a770_ptx_compile_image_ex(
+    const void* image, size_t image_size, const char* device_name,
+    int is_opencl_source, const char* extra_options,
+    a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size, int flags);
+
+A770_PTX_API int a770_ptx_compile_single_entry_ex(
+    const char* ptx_text, size_t ptx_len, const char* entry_name, const char* device_name,
+    const char* extra_options, a770_compiled_module_t* out_mod,
+    char* err_buf, size_t err_buf_size, int flags);
+
+/* Returns exact on-disk .a770bin cache path for a compiled module (0 on success, nonzero if uncached). */
+A770_PTX_API int a770_compiled_get_cache_path(a770_compiled_module_t mod, char* out_path, size_t buf_cap);
+
+/* Canonical six-field JSON SHA-256 matching tools/cache_fingerprint_retry_model.compute_cache_key. */
+A770_PTX_API int a770_ptx_compute_cache_key_sha256(
+    const char* source_sha256, int32_t target_sm, const char* compiler_fp, const char* driver_fp,
+    int32_t cache_version, const char* extra_salt, char* out65, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

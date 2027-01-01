@@ -375,17 +375,37 @@ void stream_cb_trampoline(CUstream s, CUresult status, void* ctx) {
 extern "C" {
 
 /* ---- Error & Version ---- */
+thread_local uint64_t tl_trap_consumed_epoch[64] = {};
+
+static int trap_current_dev_index() {
+    int d = current_dev();
+    return (d >= 0 && d < 64) ? d : 0;
+}
+
+static cudaError_t query_sticky_trap_error(bool consume) {
+    int d = trap_current_dev_index();
+    uint64_t ep = 0;
+    int tr = a770_get_trap_status(d, &ep);
+    if (tr == 0) return cudaSuccess;
+    if (tl_trap_consumed_epoch[d] == ep) return cudaSuccess;
+    if (consume) tl_trap_consumed_epoch[d] = ep;
+    return cudaErrorAssert;
+}
+
 cudaError_t cudaGetLastError(void) {
     cudaError_t e = tl_last_error;
     tl_last_error = cudaSuccess;
-    return e;
+    if (e != cudaSuccess) return e;
+    return query_sticky_trap_error(true);
 }
 
 cudaError_t cudaPeekAtLastError(void) {
-    return tl_last_error;
+    if (tl_last_error != cudaSuccess) return tl_last_error;
+    return query_sticky_trap_error(false);
 }
 
 const char* cudaGetErrorString(cudaError_t error) {
+    if (error == cudaErrorAssert) return "device-side assert triggered";
     const char* s = nullptr;
     if (cuGetErrorString(static_cast<CUresult>(error), &s) == CUDA_SUCCESS && s) return s;
     switch (error) {
@@ -396,6 +416,7 @@ const char* cudaGetErrorString(cudaError_t error) {
 }
 
 const char* cudaGetErrorName(cudaError_t error) {
+    if (error == cudaErrorAssert) return "cudaErrorAssert";
     const char* s = nullptr;
     if (cuGetErrorName(static_cast<CUresult>(error), &s) == CUDA_SUCCESS && s) return s;
     switch (error) {
@@ -596,7 +617,9 @@ cudaError_t cudaDeviceGetAttribute(int* value, int attr, int device) {
 
 cudaError_t cudaDeviceSynchronize(void) {
     ensure_rt_init();
-    return map_cu(cuCtxSynchronize());
+    CUresult r = cuCtxSynchronize();
+    if (r == static_cast<CUresult>(CUDA_ERROR_ASSERT)) return cudaErrorAssert;
+    return map_cu(r);
 }
 
 cudaError_t cudaThreadSynchronize(void) {
@@ -605,7 +628,13 @@ cudaError_t cudaThreadSynchronize(void) {
 
 cudaError_t cudaDeviceReset(void) {
     ensure_rt_init();
-    return map_cu(cuDevicePrimaryCtxReset_v2(current_dev()));
+    cudaError_t e = map_cu(cuDevicePrimaryCtxReset_v2(current_dev()));
+    if (e == cudaSuccess) {
+        tl_last_error = cudaSuccess;
+        int d = trap_current_dev_index();
+        tl_trap_consumed_epoch[d] = 0;
+    }
+    return e;
 }
 
 cudaError_t cudaThreadExit(void) {
@@ -1090,7 +1119,9 @@ cudaError_t cudaStreamDestroy(cudaStream_t stream) {
 
 cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
     ensure_rt_init();
-    return map_cu(cuStreamSynchronize(stream));
+    CUresult sr = cuStreamSynchronize(stream);
+    if (sr == static_cast<CUresult>(CUDA_ERROR_ASSERT)) return cudaErrorAssert;
+    return map_cu(sr);
 }
 
 cudaError_t cudaStreamQuery(cudaStream_t stream) {

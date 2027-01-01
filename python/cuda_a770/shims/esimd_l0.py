@@ -130,6 +130,7 @@ _KERNEL_SPECS = {
     "sdpa_decode_f16_o1_d128_s4_aligned": _KernelSpec("sdpa_decode_f16_o1_d128_s4_aligned", 128, "pppp" + "iiii" + "f"),
     "kv_append_paged_f16": _KernelSpec("kv_append_paged_f16", 64, "ppppppp" + "i" * 14),
     "gdn_recurrent_f32": _KernelSpec("gdn_recurrent_f32", 64, "pppppppp" + "iiii"),
+    "gdn_prep_bthd_f32": _KernelSpec("gdn_prep_bthd_f32", 32, "ppppppppppiiiiiiifi"),
 }
 
 _KIND_TO_NAME = {"p": "ptr", "i": "i32", "f": "f32"}
@@ -192,6 +193,7 @@ _ESIMD_SWIGLU_OPT_ENABLED = os.environ.get("CUDA_A770_ESIMD_SWIGLU_OPT", "1") !=
 _ESIMD_ROW_ABSMAX_ENABLED = os.environ.get("CUDA_A770_ESIMD_ROW_ABSMAX", "1") != "0"
 _ESIMD_SKINNY_GEMM_ENABLED = os.environ.get("CUDA_A770_ESIMD_SKINNY_GEMM", "1") != "0"
 _ESIMD_GDN_ENABLED = os.environ.get("CUDA_A770_ESIMD_GDN", "1") != "0"
+_ESIMD_GDN_PREP_ENABLED = os.environ.get("CUDA_A770_ESIMD_GDN_PREP", "1") != "0"
 _ESIMD_INT8_GEMV_ENABLED = os.environ.get("CUDA_A770_ESIMD_INT8_GEMV", "1") != "0"
 _DECODE_FAST_PATH_MODE_RAW = os.environ.get("CUDA_A770_DECODE_FAST_PATH", "auto")
 _DECODE_REPLAY_MOD_CACHE = None
@@ -1973,6 +1975,107 @@ def try_kv_append_and_paged_decode(q_eff, k_cache, v_cache, k_new, v_new, block_
     except Exception as e:
         _note_exception("try_kv_append_and_paged_decode", e)
         return None
+
+
+
+def try_gdn_prep_bthd_f32(q, k, v, g, beta, scale=None, use_qk_l2norm_in_kernel=False, head_first=False):
+    """Single-launch GDN fused prep producing five contiguous FP32 head-first buffers.
+
+    Whitelist: all 5 inputs FP32 on the same XPU device, contiguous, non-grad, non-neg/conj views;
+    K,V in [1,64], H_v % H_q == 0, H_v % H_g == 0, T >= 1; g/beta 3D or 4D with trailing singleton 1.
+    Reads inputs zero-copy in either BTHD (head_first=False) or BHTD (head_first=True) via flags bit1.
+    Returns (qh, kh, vh, gh, bh) or None on any guard/launch miss. Expected guard misses never touch
+    _STAT["internal_exceptions"]; dynamic module globals _ESIMD_GDN_ENABLED and _ESIMD_GDN_PREP_ENABLED
+    are read at call time so patch.object switches take effect immediately.
+    """
+    try:
+        if not _is_enabled() or not _ESIMD_GDN_ENABLED or not _ESIMD_GDN_PREP_ENABLED:
+            return None
+        import math
+        import torch
+        if not all(isinstance(t, torch.Tensor) for t in (q, k, v, g, beta)):
+            return None
+        if g.ndim == 4 and g.shape[-1] == 1:
+            g = g.squeeze(-1)
+        if beta.ndim == 4 and beta.shape[-1] == 1:
+            beta = beta.squeeze(-1)
+        for t in (q, k, v, g, beta):
+            if t.dtype != torch.float32 or t.device.type != "xpu" or t.requires_grad:
+                return None
+            if t.is_neg() or t.is_conj():
+                return None
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or g.ndim != 3 or beta.ndim != 3:
+            return None
+        if q.shape != k.shape or g.shape != beta.shape:
+            return None
+        if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous() and g.is_contiguous() and beta.is_contiguous()):
+            return None
+        if q.device != k.device or v.device != q.device or g.device != q.device or beta.device != q.device:
+            return None
+
+        bsz = int(q.shape[0])
+        tdim = int(q.shape[2] if head_first else q.shape[1])
+        hq = int(q.shape[1] if head_first else q.shape[2])
+        kdim = int(q.shape[-1])
+        bv = int(v.shape[0])
+        hv = int(v.shape[1] if head_first else v.shape[2])
+        tv = int(v.shape[2] if head_first else v.shape[1])
+        vdim = int(v.shape[-1])
+        bg = int(g.shape[0])
+        tg = int(g.shape[2] if head_first else g.shape[1])
+        hg = int(g.shape[1] if head_first else g.shape[2])
+
+        if bsz < 1 or tdim < 1 or hq < 1 or hv < 1 or hg < 1:
+            return None
+        if bv != bsz or tv != tdim or bg != bsz or tg != tdim:
+            return None
+        if kdim < 1 or kdim > 64 or vdim < 1 or vdim > 64:
+            return None
+        if hv % hq != 0 or hv % hg != 0:
+            return None
+
+        if scale is None:
+            sc = float(kdim) ** -0.5
+        elif isinstance(scale, (int, float)) and not isinstance(scale, bool):
+            sc = float(scale)
+        else:
+            return None
+        if not math.isfinite(sc):
+            return None
+
+        flags = (1 if use_qk_l2norm_in_kernel else 0) | (2 if head_first else 0)
+        gx = bsz * hv * tdim
+        if gx <= 0:
+            return None
+    except (IndexError, TypeError, ValueError, ZeroDivisionError, OverflowError, AttributeError):
+        return None
+    except Exception as e:
+        _note_exception("try_gdn_prep_bthd_f32_guard", e)
+        return None
+
+    try:
+        qh = torch.empty((bsz, hv, tdim, kdim), dtype=torch.float32, device=q.device)
+        kh = torch.empty((bsz, hv, tdim, kdim), dtype=torch.float32, device=q.device)
+        vh = torch.empty((bsz, hv, tdim, vdim), dtype=torch.float32, device=q.device)
+        gh = torch.empty((bsz, hv, tdim), dtype=torch.float32, device=q.device)
+        bh = torch.empty((bsz, hv, tdim), dtype=torch.float32, device=q.device)
+    except Exception:
+        return None
+
+    in_ptrs = tuple(int(t.data_ptr()) for t in (q, k, v, g, beta))
+    out_ptrs = tuple(int(o.data_ptr()) for o in (qh, kh, vh, gh, bh))
+    if len(set(in_ptrs + out_ptrs)) != 10 or any((p & 3) for p in in_ptrs + out_ptrs):
+        return None
+
+    vals = in_ptrs + out_ptrs + (bsz, tdim, hq, hv, hg, kdim, vdim, float(sc), int(flags))
+    sig = _KERNEL_SPECS["gdn_prep_bthd_f32"].sig
+    if len(vals) != len(sig) or len(vals) != 19:
+        return None
+    ok = _launch("gdn_prep_bthd_f32", gx, vals, vals[0], torch)
+    if not ok:
+        return None
+    return (qh, kh, vh, gh, bh)
+
 
 def try_gdn_recurrent_f32(qh, kh, vh, gh, bh, initial_state=None, output_final_state=False):
     """Single-launch FP32 recurrent gated delta rule (head-first tensors, K_dim/V_dim in [1, 64]).
