@@ -6,8 +6,10 @@ decode for flash_attn_with_kvcache). Keeps top-level imports pure stdlib and tor
 Execution tiers for an ordered N-node ESIMD chain (all tiers write the SAME caller-visible
 output buffer allocated fresh per call and the SAME stream-isolated internal scratch):
   1. command_list_replay: L0ReplaySession pre-recorded regular command list replay via
-     l0_replay.py. Argument/pointer/scalar or stream changes trigger l0_replay's safe
-     in-place replay_reset rebind; strong tensor keepalive is held by the graph.
+     l0_replay.py. Int USM pointer/scalar signatures are compared per call as one tuple:
+     unchanged signatures replay via g.run(nodes=None) with zero re-record; changed
+     signatures trigger l0_replay's safe in-place replay_reset rebind once. Only
+     executor-internal scratch tensors are pinned, never user-visible output tensors.
   2. direct_l0: FastDispatch._submit pre-packed struct.pack_into writer into the native
      launcher staging buffer (one pack call per node regardless of arg count, including
      21-arg kv_append_paged_f16 and 12-arg paged_decode).
@@ -17,8 +19,8 @@ Mode selection in "auto" follows tools/l0_graph_policy.py (choose_dispatch on
 measured_cost_model with enable_graph=False, prefer_torch_when_faster=False so choice is
 strictly between the two ESIMD submission tiers above). When tools/l0_graph_policy.py is
 not shipped alongside the install, an embedded copy of its measured calibration parameters
-and exact Fraction score formula is used (tested to match l0_graph_policy bit-for-bit on
-parameter grids). Decisions are cached outside the enqueue hot loop.
+and exact Fraction score formula is used (verified on a 160-point parameter grid for exact
+mode parity and <1e-8 score parity). Decisions are cached outside the enqueue hot loop.
 
 Safety contract:
 - Caller must establish stream ordering with producer ops and input tensor validity
