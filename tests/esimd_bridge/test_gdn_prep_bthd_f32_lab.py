@@ -348,6 +348,26 @@ class TestGdnPrepBthdF32Lab(unittest.TestCase):
         got = self._prep_lab_tensors(q, k, v, g, beta, scale, True, False)
         self._assert_prep_close(got, ref)
 
+    def test_head_first_true_matches_prep(self):
+        B, T, H, K, V = 2, 19, 4, 16, 12
+        q, k, v, g, beta = self._inputs(B, T, H, H, H, K, V)
+        qh_in, kh_in, vh_in = (t.transpose(1, 2).contiguous() for t in (q, k, v))
+        gh_in, bh_in = g.transpose(1, 2).contiguous(), beta.transpose(1, 2).contiguous()
+        scale = K ** -0.5
+        ref = self._ref_prep(qh_in, kh_in, vh_in, gh_in, bh_in, scale, True, True)
+        got = self._prep_lab_tensors(qh_in, kh_in, vh_in, gh_in, bh_in, scale, True, True)
+        self._assert_prep_close(got, ref)
+
+    def test_g_beta_4d_singleton_last_dim(self):
+        B, T, H, K, V = 2, 15, 4, 16, 20
+        q, k, v, g, beta = self._inputs(B, T, H, H, H, K, V)
+        g4 = g.unsqueeze(-1)
+        b4 = beta.unsqueeze(-1)
+        scale = K ** -0.5
+        ref = self._ref_prep(q, k, v, g4, b4, scale, True, False)
+        got = self._prep_lab_tensors(q, k, v, g4, b4, scale, True, False)
+        self._assert_prep_close(got, ref)
+
     def test_output_tail_sentinel_untouched(self):
         B, T, H, K, V = 2, 7, 4, 16, 20
         q, k, v, g, beta = self._inputs(B, T, H, H, H, K, V)
