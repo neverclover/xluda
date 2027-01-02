@@ -1,6 +1,7 @@
 """CPU-only checks for stream memory operations, validation and scheduling."""
 
 import importlib.util
+import random
 import unittest
 from pathlib import Path
 
@@ -280,6 +281,111 @@ class InterleavedTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["remaining_ops"], {"A": 0, "B": 1})
         self.assertEqual(result["waiting_streams"], [])
+
+
+class BoundaryAndStressTests(unittest.TestCase):
+    def test_random_batches_match_direct_memory_updates(self):
+        rng = random.Random(731)
+        for case in range(512):
+            initial = {0: rng.getrandbits(64), 64: rng.getrandbits(32)}
+            expected = initial.copy()
+            ops = []
+            for _ in range(rng.randint(1, 32)):
+                bits = rng.choice((32, 64))
+                addr = rng.randrange(0, 64, bits // 8)
+                value = rng.getrandbits(bits)
+                ops.append(write(value, addr=addr, bits=bits))
+                expected[addr] = value
+
+            # Check every address at each legal width, including overwritten values.
+            for addr, value in expected.items():
+                if addr % 8 == 0:
+                    ops.append(wait(value, addr=addr, bits=64))
+                ops.append(wait(value % 2**32, addr=addr, flags=rng.randrange(2)))
+
+            with self.subTest(case=case):
+                result = policy.simulate_batch(initial, ops)
+                self.assertEqual(result, {
+                    "ok": True, "executed_ops": len(ops), "error_index": -1,
+                    "errors": [], "memory": expected, "steps": len(ops), "timed_out": False,
+                })
+                # Changing one expected bit must block the trailing write.
+                mismatch = wait(expected[0] ^ 1, addr=0, bits=64)
+                blocked = policy.simulate_batch(initial, ops + [mismatch, write(1, addr=72)])
+                self.assertTrue(blocked["timed_out"])
+                self.assertEqual(blocked["error_index"], len(ops))
+                self.assertEqual(blocked["executed_ops"], len(ops))
+                self.assertEqual(blocked["memory"], expected)
+
+    def test_only_waiters_at_the_written_address_can_resume(self):
+        streams = {
+            "C": [write(55), wait(7, addr=24, bits=64)],
+            "B": [wait(7, addr=16), write(8, addr=32)],
+            "A": [wait(7, addr=8), write(9, addr=40)],
+            "producer": [write(7, addr=16)],
+        }
+        schedule = [
+            ("C", 0), ("C", 1), ("B", 0), ("A", 0), ("producer", 0),
+            ("A", 0), ("B", 0), ("B", 1), ("C", 1),
+        ]
+        result = policy.simulate_interleaved({}, streams, schedule)
+        self.assertEqual(result, {
+            "ok": False, "all_streams_completed": False,
+            "remaining_ops": {"A": 2, "B": 0, "C": 1, "producer": 0},
+            "waiting_streams": ["A", "C"], "executed_total": 4,
+            "memory": {0: 55, 16: 7, 32: 8},
+        })
+
+    def test_address_zero_is_aligned_for_both_widths(self):
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                value = 2**bits - 1
+                ops = [write(value, addr=0, bits=bits), wait(value, addr=0, bits=bits)]
+                self.assertEqual(policy.validate_batch(ops), [])
+                result = policy.simulate_batch({}, ops)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["executed_ops"], 2)
+                self.assertEqual(result["memory"], {0: value})
+
+    def test_misaligned_last_op_rejects_entire_full_batch(self):
+        prefix = [write(i, addr=0) for i in range(1023)]
+        for make_op in (write, wait):
+            for bits, addr in ((32, 2), (64, 4)):
+                with self.subTest(kind=make_op.__name__, bits=bits, addr=addr):
+                    bad = make_op(7, addr=addr, bits=bits)
+                    initial = {0: 99}
+                    result = policy.simulate_batch(initial, prefix + [bad])
+                    self.assertFalse(result["ok"])
+                    self.assertFalse(result["timed_out"])
+                    self.assertEqual(result["error_index"], 1023)
+                    self.assertIn("alignment", result["errors"][0])
+                    self.assertEqual(result["executed_ops"], 0)
+                    self.assertEqual(result["steps"], 0)
+                    self.assertEqual(result["memory"], {0: 99})
+                    self.assertEqual(initial, {0: 99})
+
+    def test_wait_conditions_are_case_sensitive_at_validation(self):
+        for bits in (32, 64):
+            for cond in ("EQ", "Neq", "lTe", "GTE"):
+                with self.subTest(bits=bits, cond=cond):
+                    bad = wait(1, bits=bits, cond=cond)
+                    self.assertTrue(any("cond" in error for error in policy.validate_op(bad)))
+                    result = policy.simulate_batch({}, [write(1), bad])
+                    self.assertEqual(result["error_index"], 1)
+                    self.assertEqual(result["executed_ops"], 0)
+                    self.assertFalse(result["timed_out"])
+                    self.assertEqual(result["memory"], {})
+
+    def test_large_integer_field_name_returns_validation_error(self):
+        bad = write(7)
+        bad[10**5000] = 1
+        errors = policy.validate_op(bad)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("field", errors[0])
+        result = policy.simulate_batch({0: 9}, [write(1), bad])
+        self.assertEqual(result["errors"], [f"[1] {errors[0]}"])
+        self.assertEqual(result["executed_ops"], 0)
+        self.assertEqual(result["memory"], {0: 9})
 
 
 if __name__ == "__main__":

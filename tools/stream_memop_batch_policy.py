@@ -6,6 +6,12 @@ zero without inserting an entry. FLUSH (wait flags bit 0) is accepted as
 metadata because every stream sees the same memory. Masks are available
 only through evaluate_condition().
 
+Use validate_op(op) or validate_batch(ops) to check inputs without running
+them. Operation fields have string names. Conditions are case-sensitive
+and must be eq, neq, lte or gte. Addresses are non-negative byte offsets
+aligned to 4 bytes for 32-bit operations and 8 bytes for 64-bit operations.
+Address zero is valid for both widths.
+
 simulate_batch validates the entire batch before execution. A failed wait
 blocks every subsequent operation, so one check suffices to detect a stall.
 Steps count attempts, including that final check. max_steps is validated for
@@ -28,6 +34,14 @@ complete just the wait, advancing by one. A write alone never wakes a stream.
 >>> schedule = [("A", 0), ("A", 0), ("B", 0), ("A", 0), ("A", 1)]
 >>> simulate_interleaved({}, streams, schedule)["executed_total"]
 3
+
+Run the CPU tests from the repository root with
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_stream_memop_batch_policy.py" -v
+
+The tests use a fixed seed to reproduce 512 batches of mixed-width writes
+and waits. They also check partial progress across streams and rejection
+of an invalid final operation in a full 1024-operation batch.
 """
 
 import operator
@@ -90,7 +104,12 @@ def validate_op(op: dict) -> list[str]:
     alignment = bits // 8
     is_wait = kind.startswith("wait")
     allowed = _WAIT_FIELDS if is_wait else _WRITE_FIELDS
-    errors = [f"unexpected field {field!r}" for field in op if field not in allowed]
+    errors = []
+    for field in op:
+        if not isinstance(field, str):
+            errors.append("field names must be strings")
+        elif field not in allowed:
+            errors.append(f"unexpected field {field!r}")
 
     addr = op.get("addr")
     if not _is_int(addr) or addr < 0:
