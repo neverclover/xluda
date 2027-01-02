@@ -10,11 +10,19 @@ manifest_ok and check_zero_config_env(env, allowed_keys)["ok"] as env_check_ok.
 Group the records by sample and call evaluate_scorecard(results, doctor_meta).
 For example, evaluate_scorecard({}) returns six NOT_RUN samples and score 0.0.
 
+Use relative file paths with forward slashes. Dots within names are valid.
+Empty components (including trailing slashes), standalone "." or "..", drive
+prefixes and other colons are invalid. A change in the type of size is also
+reported as a modification even when the numeric values compare equal.
+The environment allowlist matches whole names case-insensitively. Empty
+values count toward the prefix total but do not require an allowance.
+
 A passing cold run requires cold, exit_ok, task_ok, env_check_ok and manifest_ok
 to be True, used_xpu_substitution to be False (default for every sample), and
-nonblank strings for clean_snapshot_id and gpu_proof. A bare HTTP 200 status
-is insufficient. The caller supplies a verified description such as the GPU
-device and nonzero layer offload count. A missing proof can be recorded as None.
+nonblank strings for clean_snapshot_id and gpu_proof. One or more HTTP 200
+statuses alone are insufficient. The caller verifies GPU execution and
+describes it in gpu_proof, for example with the device and nonzero layer
+offload count for llama.cpp. A missing proof can be recorded as None.
 Three distinct passing cold snapshot IDs (trimmed) earn the full sample weight,
 even if other cold runs failed. Hot runs never earn points or erase failures.
 Otherwise the result is FAIL, or NOT_RUN for an empty list. The score always
@@ -24,7 +32,13 @@ Doctor statistics are separate from scoring. Count each sample once per
 category across cold and hot runs. Any likely_works is an acceptance, any
 partial_or_risky is a warning (possibly overlapping), and only unanimous
 unlikely_blocked predictions on a passing sample count as a false block.
-Optional doctor_meta maps sample names to dicts such as {"truncated": True}.
+Pass doctor_meta=None or a dict such as {"blender_cycles": {"truncated": True}}.
+Each known sample's metadata must be a dict. The optional truncated flag
+defaults to False and must be a bool. Invalid types and unknown sample names
+raise ValueError.
+
+Run the CPU tests from the repository root with
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_prebuilt_binary_scorecard.py" -v
 """
 
 import re
@@ -49,7 +63,8 @@ EXPECTED_ARTIFACTS: dict[str, str] = {
 }
 
 _PREDICTIONS = ("likely_works", "partial_or_risky", "unlikely_blocked")
-_HTTP_STATUS = re.compile(r"(?:HTTP(?:/\d+(?:\.\d+)?)?\s+)?200(?:\s+OK)?", re.I)
+_HTTP_STATUS = r"(?:HTTP(?:/\d+(?:\.\d+)?)?\s+)?200(?:\s+OK)?"
+_HTTP_ONLY = re.compile(rf"{_HTTP_STATUS}(?:\s+{_HTTP_STATUS})*", re.I)
 
 
 def _manifest_paths(manifest: dict, side: str, reasons: list[str]) -> set[str]:
@@ -82,6 +97,14 @@ def _manifest_paths(manifest: dict, side: str, reasons: list[str]) -> set[str]:
     return paths
 
 
+def _entry_changed(before: object, after: object) -> bool:
+    # Dict equality alone treats False, 0 and 0.0 as interchangeable sizes.
+    if isinstance(before, dict) and isinstance(after, dict):
+        if type(before.get("size")) is not type(after.get("size")):
+            return True
+    return before != after
+
+
 def validate_directory_manifest(before: dict[str, dict], after: dict[str, dict]) -> dict:
     """Report invalid entries on either side and all changes to exact paths."""
     reasons = []
@@ -89,7 +112,7 @@ def validate_directory_manifest(before: dict[str, dict], after: dict[str, dict])
     new = _manifest_paths(after, "after", reasons)
     added = sorted(new - old)
     removed = sorted(old - new)
-    modified = sorted(path for path in old & new if before[path] != after[path])
+    modified = sorted(path for path in old & new if _entry_changed(before[path], after[path]))
     return {
         "ok": not (added or removed or modified or reasons),
         "added": added,
@@ -168,7 +191,7 @@ def evaluate_sample(sample_key: str, runs: list[dict]) -> dict:
             and run["exit_ok"]
             and run["task_ok"]
             and proof
-            and not _HTTP_STATUS.fullmatch(proof)
+            and not _HTTP_ONLY.fullmatch(proof)
             and not run.get("used_xpu_substitution", False)
             and run["env_check_ok"]
             and run["manifest_ok"]

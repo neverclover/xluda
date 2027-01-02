@@ -1,5 +1,6 @@
 """CPU-only contract tests for the public prebuilt binary scorecard."""
 
+import random
 import unittest
 
 from tools import prebuilt_binary_scorecard as card
@@ -85,6 +86,70 @@ class ManifestTests(unittest.TestCase):
                 self.assertGreaterEqual(len(reasons), 2)
                 self.assertEqual(reasons, sorted(reasons))
 
+    def test_dotted_names_and_noncanonical_file_paths(self):
+        for path in (".hidden", ".config/app.dll", "bin.v2/sub.dir/file..v1"):
+            with self.subTest(path=path):
+                files = {path: self.entry}
+                self.assertTrue(card.validate_directory_manifest(files, files)["ok"])
+
+        for path in (".", "bin/./app", "bin/.", "C:", "d:bin/app", "C:/bin/app",
+                     "bin/C:app", "bin/app:stream", "bin/", "bin/app.dll/"):
+            with self.subTest(path=path):
+                files = {path: self.entry}
+                for before, after in ((files, {}), ({}, files), (files, files)):
+                    diff = card.validate_directory_manifest(before, after)
+                    self.assertFalse(diff["ok"])
+                    self.assertEqual(len(diff["invalid_reasons"]), len(before) + len(after))
+
+    def test_size_type_change_counts_as_invalid_and_modified(self):
+        for size, invalid in ((0, False), (1, True), (7, 7.0)):
+            valid_entry = {"app.dll": dict(self.entry, size=size)}
+            invalid_entry = {"app.dll": dict(self.entry, size=invalid)}
+            for before, after in ((valid_entry, invalid_entry), (invalid_entry, valid_entry)):
+                invalid_side = "before" if before is invalid_entry else "after"
+                with self.subTest(size=size, invalid=invalid, invalid_side=invalid_side):
+                    diff = card.validate_directory_manifest(before, after)
+                    self.assertFalse(diff["ok"])
+                    self.assertEqual(len(diff["invalid_reasons"]), 1)
+                    self.assertEqual(diff["modified"], ["app.dll"])
+
+    def test_randomized_manifest_invariants(self):
+        rng = random.Random(770)
+        for case in range(600):
+            before, after = {}, {}
+            expected = {"added": [], "removed": [], "modified": []}
+            for i in range(rng.randint(1, 16)):
+                path = f"bin.v2/lib{i}.dll"
+                entry = {"size": rng.randrange(2**32), "sha256": f"{rng.getrandbits(256):064x}"}
+                action = rng.choice(("keep", *expected)) if case % 2 else "keep"
+                if action != "keep":
+                    expected[action].append(path)
+                if action != "added":
+                    before[path] = entry
+                if action == "modified":
+                    after[path] = dict(entry, size=entry["size"] + 1)
+                elif action != "removed":
+                    after[path] = entry
+
+            # Identical invalid entries must fail even with no path or content differences.
+            invalid = case % 3 == 0
+            if invalid:
+                path, entry = rng.choice((
+                    ("../file", self.entry), ("bin/", self.entry),
+                    ("bad-size", dict(self.entry, size=-1)),
+                    ("bad-hash", dict(self.entry, sha256="g" * 64)),
+                ))
+                before[path] = after[path] = entry
+
+            with self.subTest(case=case):
+                diff = card.validate_directory_manifest(before, after)
+                for field, paths in expected.items():
+                    self.assertEqual(diff[field], sorted(paths))
+                self.assertEqual(bool(diff["invalid_reasons"]), invalid)
+                self.assertEqual(diff["ok"], not invalid and before == after)
+                issues = (diff["added"], diff["removed"], diff["modified"], diff["invalid_reasons"])
+                self.assertEqual(diff["ok"], not any(issues))
+
 
 class EnvironmentTests(unittest.TestCase):
     def test_mixed_case_prefix_and_exact_allowlist(self):
@@ -110,6 +175,23 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(check["cuda_a770_key_count"], 1)
         self.assertEqual(check["unexpected_keys"], [])
         self.assertFalse(card.check_zero_config_env({"cuda_a770_x": " "})["ok"])
+
+    def test_bin_dir_allowlist_matches_case_variants_but_not_similar_names(self):
+        names = ("cuda_a770_bin_dir", "CUDA_A770_BIN_DIR", "CuDa_A770_Bin_Dir")
+        for name in names:
+            for allowed in names:
+                with self.subTest(name=name, allowed=allowed):
+                    values = {name: "bin"}
+                    check = card.check_zero_config_env(values, (allowed,))
+                    self.assertTrue(check["ok"])
+                    self.assertEqual(check["allowed_present"], [name])
+                    self.assertEqual(check["unexpected_keys"], [])
+                    values["cuDA_A770_Bin_Dir2"] = "other"
+                    check = card.check_zero_config_env(values, (allowed, allowed.swapcase()))
+                    self.assertFalse(check["ok"])
+                    self.assertEqual(check["cuda_a770_key_count"], 2)
+                    self.assertEqual(check["allowed_present"], [name])
+                    self.assertEqual(check["unexpected_keys"], ["cuDA_A770_Bin_Dir2"])
 
 
 class SampleTests(unittest.TestCase):
@@ -183,6 +265,15 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(recovered["status"], "PASS")
         self.assertEqual(recovered["failed_cold_count"], 1)
         self.assertEqual(recovered["distinct_passing_snapshots"], 3)
+
+    def test_multiple_http_responses_alone_are_not_gpu_proof(self):
+        statuses = "HTTP/1.1 200 OK\r\n\r\n  HTTP/2 200 OK\n200"
+        key = "llama_cpp_cuda_zip"
+        sample = card.evaluate_sample(key, three_runs(gpu_proof=statuses))
+        self.assertEqual(sample["status"], "FAIL")
+        self.assertEqual(sample["failed_cold_count"], 3)
+        proof = statuses + "\nCUDA0 offloaded 24 layers"
+        self.assertEqual(card.evaluate_sample(key, three_runs(gpu_proof=proof))["status"], "PASS")
 
 
 class ScorecardTests(unittest.TestCase):
@@ -265,8 +356,62 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(result["pass_count"], 6)
         self.assertEqual(result["doctor"]["correct_accept_sample_count"], 6)
 
+    def test_six_measured_samples_keep_score_when_doctor_predictions_reverse(self):
+        passed = {"llama_cpp_cuda_zip", "torch_cu124_wheel", "numba_cuda_jit"}
+        failed = ["onnxruntime_gpu", "blender_cycles", "cupy_rawkernel"]
+
+        def records(accepted):
+            return {
+                key: three_runs(
+                    task_ok=key in passed,
+                    predicted_doctor="likely_works" if key in accepted else "unlikely_blocked",
+                )
+                for key in card.SAMPLE_WEIGHTS
+            }
+
+        meta = {key: {"truncated": True} for key in failed}
+        wrong = card.evaluate_scorecard(records(failed), meta)
+        correct = card.evaluate_scorecard(records(passed))
+
+        for result in (wrong, correct):
+            self.assertEqual(result["points_max"], 100)
+            self.assertTrue(result["denominator_lock_ok"])
+            self.assertEqual(result["points_awarded"], 55)
+            self.assertEqual(result["score"], 0.55)
+            self.assertEqual(result["pass_count"], 3)
+            self.assertEqual([s["sample"] for s in result["samples"] if s["status"] == "FAIL"],
+                             failed)
+        self.assertEqual(wrong["samples"], correct["samples"])
+        self.assertEqual(wrong["doctor"]["false_accept_sample_keys"], failed)
+        self.assertEqual(wrong["doctor"]["false_accept_count"], 3)
+        self.assertEqual(wrong["doctor"]["false_block_sample_count"], 3)
+        self.assertEqual(wrong["doctor"]["correct_accept_sample_count"], 0)
+        self.assertEqual(wrong["doctor"]["truncated_sample_count"], 3)
+        self.assertEqual(correct["doctor"]["false_accept_count"], 0)
+        self.assertEqual(correct["doctor"]["false_block_sample_count"], 0)
+        self.assertEqual(correct["doctor"]["correct_accept_sample_count"], 3)
+        self.assertEqual(correct["doctor"]["truncated_sample_count"], 0)
+
 
 class ValidationTests(unittest.TestCase):
+    def test_doctor_metadata_requires_nested_dicts_and_strict_boolean_flags(self):
+        key = "blender_cycles"
+        results = {key: three_runs()}
+        for meta in (False, 0, [], "", {key: True}, {key: None}, {key: []}, {"unknown": {}}):
+            with self.subTest(meta=meta):
+                with self.assertRaises(ValueError):
+                    card.evaluate_scorecard(results, meta)
+        for flag in (0, 1, 0.0, "false", None, [], {}):
+            with self.subTest(flag=flag):
+                with self.assertRaises(ValueError):
+                    card.evaluate_scorecard(results, {key: {"truncated": flag}})
+        for meta in (None, {}, {key: {}}, {key: {"truncated": False}}):
+            with self.subTest(meta=meta):
+                result = card.evaluate_scorecard(results, meta)
+                self.assertEqual(result["doctor"]["truncated_sample_count"], 0)
+        result = card.evaluate_scorecard(results, {key: {"truncated": True}})
+        self.assertEqual(result["doctor"]["truncated_sample_count"], 1)
+
     def test_bad_arguments_raise_value_error(self):
         for function, args in (
             (card.validate_directory_manifest, ([], {})),
