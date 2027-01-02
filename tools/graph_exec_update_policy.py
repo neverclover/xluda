@@ -11,6 +11,13 @@ This model treats a parameter-only update as successful and updatable when
 ``allow_param_value_change`` is true.  It returns code 5 for that update, so
 ``updatable`` is true exactly for result codes 0 and 5 when parameter changes
 are allowed.  Kernel function changes always use code 4 in this model.
+
+Typical use is ``compare_graphs(old_nodes, new_nodes)`` followed by
+``apply_graph_update(exec_nodes, new_nodes)``.  Both functions accept the
+``allow_param_value_change`` keyword and never mutate caller-owned objects.
+The focused test command is
+``python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p
+"test_graph_exec_update_policy.py" -v``.
 """
 
 from __future__ import annotations
@@ -82,7 +89,8 @@ def _canonical(value: Any, active: set[int] | None = None) -> tuple[Any, ...]:
             return ("float", "nan")
         if math.isinf(value):
             return ("float", "-inf" if value < 0 else "inf")
-        return ("float", repr(value))
+        # Python treats both signed zero values as the same float parameter.
+        return ("float", 0.0 if value == 0.0 else value)
     if isinstance(value, str):
         return ("str", value)
     value_id = id(value)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import random
 import unittest
 
 from tools.graph_exec_update_policy import (
@@ -195,8 +196,10 @@ class GraphExecUpdatePolicyTests(unittest.TestCase):
     def test_parameter_value_order_in_nested_dict_does_not_change_value(self):
         base = self.kernel_graph()
         base[1]["params"]["nested"] = {"a": 1, "b": [2, 3]}
+        base[1]["params"]["signed_zero"] = -0.0
         new = copy.deepcopy(base)
         new[1]["params"]["nested"] = {"b": [2, 3], "a": 1}
+        new[1]["params"]["signed_zero"] = 0.0
         result = compare_graphs(base, new)
         self.assertEqual(result["update_result"], CUDA_GRAPH_UPDATE_SUCCESS)
 
@@ -242,6 +245,101 @@ class GraphExecUpdatePolicyTests(unittest.TestCase):
         self.assertTrue(checks["functions_same"])
         self.assertFalse(checks["params_same"])
         self.assertTrue(checks["sizes_same"])
+
+    def test_required_fields_for_every_supported_kind(self):
+        templates = {
+            "kernel": {"id": "n", "kind": "kernel", "deps": [], "func": "f", "params": {}},
+            "memcpy": {"id": "n", "kind": "memcpy", "deps": [], "bytes": 1, "kind_flag": "h2d"},
+            "memset": {"id": "n", "kind": "memset", "deps": [], "bytes": 1},
+            "host": {"id": "n", "kind": "host", "deps": []},
+            "event_record": {"id": "n", "kind": "event_record", "deps": [], "event": "evt"},
+            "event_wait": {"id": "n", "kind": "event_wait", "deps": [], "event": "evt"},
+            "empty": {"id": "n", "kind": "empty", "deps": []},
+        }
+        required = {
+            "kernel": ("func", "params"),
+            "memcpy": ("bytes", "kind_flag"),
+            "memset": ("bytes",),
+            "host": (),
+            "event_record": ("event",),
+            "event_wait": ("event",),
+            "empty": (),
+        }
+        for kind, template in templates.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(validate_graph([template]), [])
+                for field in required[kind]:
+                    missing = copy.deepcopy(template)
+                    del missing[field]
+                    issues = validate_graph([missing])
+                    self.assertTrue(
+                        any(field in issue and "missing" in issue for issue in issues),
+                        msg=f"missing {kind}.{field} was not reported",
+                    )
+
+    def test_three_layer_diamond_reordering_keeps_topology(self):
+        base = [
+            {"id": "root", "kind": "empty", "deps": []},
+            {"id": "a1", "kind": "empty", "deps": ["root"]},
+            {"id": "a2", "kind": "empty", "deps": ["root"]},
+            {"id": "b1", "kind": "empty", "deps": ["a1", "a2"]},
+            {"id": "b2", "kind": "empty", "deps": ["a1", "a2"]},
+            {"id": "sink", "kind": "empty", "deps": ["b1", "b2"]},
+        ]
+        reordered = [
+            {"id": "root", "kind": "empty", "deps": []},
+            {"id": "a2", "kind": "empty", "deps": ["root"]},
+            {"id": "a1", "kind": "empty", "deps": ["root"]},
+            {"id": "b2", "kind": "empty", "deps": ["a2", "a1"]},
+            {"id": "b1", "kind": "empty", "deps": ["a2", "a1"]},
+            {"id": "sink", "kind": "empty", "deps": ["b2", "b1"]},
+        ]
+        result = compare_graphs(base, reordered)
+        self.assertEqual(result["update_result"], CUDA_GRAPH_UPDATE_SUCCESS)
+        self.assertTrue(result["checks"]["topology_same"])
+        self.assertEqual(result["changed_nodes"], [])
+
+    def test_random_small_graphs_obey_result_priority_invariants(self):
+        rng = random.Random(20270102)
+        allowed_results = {
+            CUDA_GRAPH_UPDATE_SUCCESS,
+            CUDA_GRAPH_UPDATE_ERROR,
+            CUDA_GRAPH_UPDATE_ERROR_TOPOLOGY_CHANGED,
+            CUDA_GRAPH_UPDATE_ERROR_NODE_TYPE_CHANGED,
+            CUDA_GRAPH_UPDATE_ERROR_FUNCTION_CHANGED,
+            CUDA_GRAPH_UPDATE_ERROR_PARAMETERS_CHANGED,
+        }
+        for iteration in range(240):
+            base = self.kernel_graph()
+            new = copy.deepcopy(base)
+            mutation = rng.randrange(6)
+            if mutation == 1:
+                new[1]["params"]["alpha"] = rng.randrange(1, 1000)
+            elif mutation == 2:
+                new[1]["func"] = f"kernel_{rng.randrange(1, 1000)}"
+            elif mutation == 3:
+                new[1] = {"id": "k", "kind": "empty", "deps": ["root"]}
+            elif mutation == 4:
+                new[2]["deps"] = ["root"]
+            elif mutation == 5:
+                new.append({"id": "root", "kind": "empty", "deps": []})
+            result = compare_graphs(base, new)
+            with self.subTest(iteration=iteration, mutation=mutation):
+                self.assertIn(result["update_result"], allowed_results)
+                self.assertEqual(result["updatable"], result["update_result"] in (0, 5))
+
+    def test_nested_parameter_values_are_deep_copied(self):
+        base = self.kernel_graph()
+        new = copy.deepcopy(base)
+        new[1]["params"]["nested"] = {
+            "mapping": {"items": [1, {"tuple_value": ("x", 2)}]},
+            "tuple_value": ({"inside": [3, 4]},),
+        }
+        expected = copy.deepcopy(new)
+        applied = apply_graph_update(base, new)
+        new[1]["params"]["nested"]["mapping"]["items"][1]["tuple_value"] = ("changed",)
+        new[1]["params"]["nested"]["tuple_value"][0]["inside"].append(5)
+        self.assertEqual(applied["graph"], expected)
 
 
 if __name__ == "__main__":
