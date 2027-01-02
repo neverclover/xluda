@@ -1,6 +1,7 @@
 """CPU-only contract tests for launch configuration and attribute planning."""
 
 from copy import deepcopy
+import random
 import unittest
 
 from tools import launch_ex_attribute_policy as policy
@@ -306,6 +307,143 @@ class PlanTests(unittest.TestCase):
         result["effective"]["access_policy_window"]["num_bytes"] = 0
         result["effective"]["programmatic_event"]["enabled"] = True
         self.assertEqual((config, caps), original)
+
+    def test_known_attribute_matrix(self):
+        caps = {
+            "supports_access_policy_window": True,
+            "supports_cooperative": True,
+            "supports_programmatic": True,
+            "supported_sync_policies": ["blocking_sync"],
+            "max_cluster_size": 8,
+        }
+        window = {"hit_ratio": 1.0, "num_bytes": 0}
+        cases = {
+            "access_policy_window": (window, window),
+            "cooperative": (True, True),
+            "synchronization_policy": ("blocking_sync", "blocking_sync"),
+            "cluster_dimension": ([1, 1, 1], (1, 1, 1)),
+            "programmatic_stream_serialization": (True, True),
+            "programmatic_event": ({"enabled": True}, {"enabled": True, "flags": 0}),
+            "priority": (-7, -7),
+            "mem_sync_domain": ("default", "default"),
+            "ignore": (0, None),
+        }
+        scheduling = "cluster_scheduling_policy_preference"
+        self.assertEqual(cases.keys() | {scheduling}, policy.KNOWN_ATTRIBUTES)
+        for name, (value, normalized) in cases.items():
+            with self.subTest(name=name):
+                expected = {} if name == "ignore" else {name: normalized}
+                trivial = [name] if name == "cluster_dimension" else []
+                self.assertAccepted(single(name, value, **caps), expected, trivial)
+
+        # A scheduling preference must also invalidate an otherwise valid plan.
+        items = [attr(name, value) for name, (value, _) in cases.items()]
+        expected = {name: value for name, (_, value) in cases.items() if name != "ignore"}
+        self.assertAccepted(policy.plan_launch_attributes(items, caps=caps),
+                            expected, ["cluster_dimension"])
+        items.append(attr(scheduling, "default"))
+        self.assertRejected(policy.plan_launch_attributes(items, caps=caps),
+                            801, "unsupported_cluster_scheduling_policy_preference", scheduling)
+
+    def test_randomized_failures_discard_every_effective_attribute(self):
+        rng = random.Random(7163)
+        invalid = [
+            attr("priority", True), attr("cluster_dimension", [1, 1, 0]),
+            attr("cooperative", 1), attr("programmatic_event", {"enabled": 0}),
+            attr("programmatic_stream_serialization", 0), attr("ignore", -1),
+            attr("synchronization_policy", "unknown"), attr("access_policy_window", []),
+        ]
+        for case in range(512):
+            bad = rng.choice(invalid)
+            valid = [
+                attr("priority", rng.randint(-32, 32)), attr("cluster_dimension", [1, 1, 1]),
+                attr("synchronization_policy", "default"), attr("mem_sync_domain", "default"),
+                attr("programmatic_event", {"enabled": False, "flags": rng.randrange(16)}),
+                attr("programmatic_stream_serialization", False), attr("access_policy_window", None),
+            ]
+            # Keep the malformed value distinct from every name in the valid prefix.
+            pool = [item for item in valid if item["name"] != bad["name"]]
+            prefix = rng.sample(pool, rng.randint(1, len(pool)))
+            errors = [
+                (attr(f"unknown_{case}", None), 801, "unknown_attribute"),
+                (deepcopy(rng.choice(prefix)), 1, "duplicate_attribute"),
+                (bad, 1, "invalid_value"),
+            ]
+            rng.shuffle(errors)
+            # Rotate the suffix so every error must win exactly once per prefix.
+            for index, (first, code, kind) in enumerate(errors):
+                with self.subTest(case=case, first=kind, name=first["name"]):
+                    suffix = errors[index:] + errors[:index]
+                    items = prefix + [item for item, _, _ in suffix]
+                    result = policy.plan_launch_attributes(items)
+                    self.assertIs(result["accepted"], False)
+                    self.assertRejected(result, code, kind, first["name"])
+
+    def test_boolean_values_rejected_in_numeric_attribute_fields(self):
+        for flag in (True, False):
+            with self.subTest(flag=flag):
+                self.assertInvalidValues("priority", [flag])
+                self.assertInvalidValues("ignore", [flag])
+                self.assertInvalidValues("programmatic_event", [{"enabled": False, "flags": flag}])
+                self.assertInvalidValues("access_policy_window", [
+                    {"hit_ratio": flag, "num_bytes": 1},
+                    {"hit_ratio": 1, "num_bytes": flag},
+                ], supports_access_policy_window=True)
+                with self.assertRaises(ValueError):
+                    policy.plan_launch_attributes([], caps={"max_cluster_size": flag})
+
+    def test_boolean_dimensions_and_launch_limits(self):
+        unit = (1, 1, 1)
+        for flag in (True, False):
+            for axis in range(3):
+                with self.subTest(flag=flag, axis=axis):
+                    dims = list(unit)
+                    dims[axis] = flag
+                    self.assertInvalidValues("cluster_dimension", [dims])
+                    for grid, block in ((dims, unit), (unit, dims)):
+                        result = policy.validate_launch_config(grid, block, 0)
+                        self.assertIs(result["ok"], False)
+                        self.assertEqual(result["reason"], "null_or_bad_dim")
+            for field in ("shared_mem_bytes", "max_threads_per_block", "hw_slm_bytes"):
+                with self.subTest(flag=flag, field=field):
+                    options = {"shared_mem_bytes": 0, field: flag}
+                    result = policy.validate_launch_config(unit, unit, **options)
+                    self.assertIs(result["ok"], False)
+                    self.assertEqual(result["error_code"], 1)
+
+    def test_nested_window_and_launch_inputs_are_independent(self):
+        window = {
+            "hit_ratio": 0.25,
+            "num_bytes": 256,
+            "metadata": {"ranges": [{"offsets": [0, 64]}]},
+        }
+        config = {
+            "grid": [4, 1, 1], "block": [16, 1, 1], "shared_mem_bytes": 0,
+            "attributes": [
+                attr("access_policy_window", window),
+                attr("synchronization_policy", "spin"),
+                attr("cluster_dimension", [1, 1, 1]),
+            ],
+        }
+        caps = {"supports_access_policy_window": True, "supported_sync_policies": ["spin"]}
+        original = deepcopy((config, caps))
+        rejected = policy.plan_launch_ex(config, True, caps={"supports_access_policy_window": True})
+        self.assertRejected(rejected, 801, "unsupported_sync_policy", "synchronization_policy")
+        self.assertEqual((config, caps), original)
+
+        plan = policy.plan_launch_ex(config, True, caps=caps)
+        self.assertIs(plan["accepted"], True)
+        self.assertEqual((config, caps), original)
+        planned_window = plan["effective"]["access_policy_window"]
+        self.assertEqual(planned_window, window)
+        planned_window["metadata"]["ranges"][0]["offsets"].append(128)
+        self.assertEqual((config, caps), original)
+        snapshot = deepcopy(plan)
+        window["metadata"]["ranges"].clear()
+        config["attributes"][-1]["value"][0] = 2
+        config["grid"][0] = 8
+        caps["supported_sync_policies"].clear()
+        self.assertEqual(plan, snapshot)
 
 
 if __name__ == "__main__":

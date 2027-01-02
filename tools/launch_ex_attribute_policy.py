@@ -13,6 +13,12 @@ and cluster scheduling preferences is unimplemented, so both are rejected.
 Non-default synchronization policies require an explicit Level Zero binding
 in supported_sync_policies. Invalid capability overrides raise ValueError.
 
+Pass a list of name/value dictionaries in config["attributes"]. On failure,
+inspect error_kind and rejected_attribute. The effective mapping and the
+emulated_or_trivial list are both empty even after a valid prefix. On success,
+the plan owns a deep copy of any access policy window, including nested
+metadata, so editing the plan or the input leaves the other unchanged.
+
 Example from the repository root
 
     >>> from tools.launch_ex_attribute_policy import plan_launch_ex
@@ -22,8 +28,17 @@ Example from the repository root
     'unsupported_cooperative'
     >>> plan_launch_ex(config, True, caps={"supports_cooperative": True})["effective"]
     {'cooperative': True}
+
+Run the CPU tests for this module from the repository root
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_launch_ex_attribute_policy.py" -v
+
+The randomized cases use a fixed seed. Each valid prefix is followed by
+unknown, duplicate and malformed attributes in three different orders to
+check which error wins and that the rejected plan exposes no partial state.
 """
 
+from copy import deepcopy
 from math import prod
 
 
@@ -223,7 +238,7 @@ def plan_launch_attributes(attributes: list[dict] | None, *, caps: dict | None =
                 return _failure(CUDA_ERROR_NOT_SUPPORTED, "unsupported_access_policy_window", name)
             if not _valid_window(value):
                 return _failure(CUDA_ERROR_INVALID_VALUE, "invalid_value", name)
-            value = value.copy()
+            value = deepcopy(value)
 
         effective[name] = value
 
