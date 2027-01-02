@@ -1,6 +1,8 @@
 """CPU-only regression tests for the occupancy reference model."""
 
+import random
 import unittest
+from itertools import product
 
 from tools.occupancy_curve_model import (
     max_active_blocks_per_sm,
@@ -324,6 +326,126 @@ class PotentialBlockSizeTests(unittest.TestCase):
         )
         self.assertEqual(caps, CAPS)
         self.assertEqual(candidates, [1, 31, 123, 1024])
+
+
+class OccupancyStressTests(unittest.TestCase):
+    def test_random_device_limits_bound_residency(self):
+        rng = random.Random(20270102)
+        for case in range(1000):
+            block_limit = rng.randint(1, 1024)
+            hw_slm = rng.randint(0, 128 * KIB)
+            optin_cap = rng.randint(0, hw_slm)
+            default_cap = rng.randint(0, optin_cap)
+            reg_limit = rng.randint(1, 65536)
+            caps = dict(
+                max_threads_per_block=block_limit,
+                max_threads_per_sm=rng.randint(block_limit, 4096),
+                hw_slm_bytes=hw_slm,
+                default_dynamic_slm_cap_bytes=default_cap,
+                optin_slm_bytes=optin_cap,
+                regs_per_sm=rng.choice((0, rng.randint(reg_limit, 131072))),
+                regs_per_block_limit=reg_limit,
+                max_blocks_per_sm=rng.randint(1, 32),
+                warp_size=rng.choice((8, 16, 32, 64)),
+                smem_allocation_granularity=rng.choice((1, 128, 256)),
+                reg_allocation_granularity=rng.choice((1, 64, 96, 256)),
+                sm_count=rng.randint(1, 128),
+            )
+            threads = rng.randint(1, block_limit)
+            static = rng.randint(0, optin_cap)
+            dynamic = rng.randint(0, optin_cap)
+            regs = rng.randint(0, 255)
+            optin = rng.choice((False, True))
+            with self.subTest(case=case, caps=caps, threads=threads, static=static,
+                              dynamic=dynamic, regs=regs, optin=optin):
+                result = max_active_blocks_per_sm(
+                    static, dynamic, threads, regs, use_optin_slm=optin, device_caps=caps
+                )
+                n = result["num_blocks"]
+                self.assertGreaterEqual(n, 0)
+                self.assertEqual(result["by_max_blocks"], caps["max_blocks_per_sm"])
+                self.assertEqual(n, min(
+                    result["by_threads"], result["by_slm"], result["by_regs"],
+                    caps["max_blocks_per_sm"],
+                ))
+                self.assertLessEqual(n * threads, caps["max_threads_per_sm"])
+                self.assertLessEqual(n * (static + dynamic), optin_cap)
+                if not optin:
+                    self.assertLessEqual(n * (static + dynamic), static + default_cap)
+
+    def test_exhaustive_small_devices_against_feasible_block_counts(self):
+        sizes = list(range(1, 9))
+        max_blocks = 4
+
+        def dynamic(b):
+            return b // 2
+
+        for threads, slm, static, optin in product(
+            range(1, 17), range(13), (0, 1, 3), (False, True)
+        ):
+            caps = dict(
+                CAPS, max_threads_per_block=sizes[-1], max_threads_per_sm=threads,
+                hw_slm_bytes=slm, optin_slm_bytes=slm, default_dynamic_slm_cap_bytes=slm // 2,
+                regs_per_sm=0, max_blocks_per_sm=max_blocks, sm_count=3,
+            )
+            with self.subTest(threads=threads, slm=slm, static=static, optin=optin):
+                # Enumerate placements directly. Zero blocks is always feasible.
+                feasible = (
+                    (n * b, -b, n)
+                    for b in sizes
+                    for n in range(max_blocks + 1)
+                    if n * b <= threads
+                    and n * (static + dynamic(b)) <= slm
+                    and (optin or n * (static + dynamic(b)) <= static + slm // 2)
+                )
+                peak, negative_size, count = max(feasible)
+                result = occupancy_max_potential_block_size(
+                    static, 0, 0, candidate_blocks=sizes, use_optin_slm=optin,
+                    device_caps=caps, callback=dynamic,
+                )
+                self.assertEqual(result["max_occupancy_threads"], peak)
+                self.assertEqual(result["block_size"], -negative_size)
+                self.assertEqual(result["min_grid_size"], 3 * count)
+                self.assertEqual(result["candidates_evaluated"], len(sizes))
+
+    def test_invalid_later_callback_result_stops_search(self):
+        for bad in (-1, -4096, True, 1.0, "0", None):
+            with self.subTest(bad=bad):
+                calls = []
+                with self.assertRaises(ValueError):
+                    occupancy_max_potential_block_size(
+                        0, 0, 0, device_caps=CAPS, candidate_blocks=[96, 128, 256],
+                        callback=lambda b: bad if b == 128 else 0, callback_calls=calls,
+                    )
+                self.assertEqual(calls, [96, 128])
+
+    def test_invalid_candidate_lists_on_small_device(self):
+        caps = dict(CAPS, max_threads_per_block=7)
+        for sizes in ([1, 7, 6], [1, 6, 6], [0, 7], [True, 2, 7], [1, False], [1, 7, 8]):
+            with self.subTest(sizes=sizes):
+                original = sizes.copy()
+                with self.assertRaises(ValueError):
+                    occupancy_max_potential_block_size(
+                        0, 0, 0, candidate_blocks=sizes, device_caps=caps, callback=self.fail
+                    )
+                self.assertEqual(sizes, original)
+
+    def test_callback_cannot_mix_device_limits_during_search(self):
+        caps = dict(CAPS, max_threads_per_sm=1024, sm_count=2)
+
+        def dynamic(b):
+            if b == 64:
+                # Simulate a refresh of the caller's shared device information.
+                caps.update(max_threads_per_sm=256, sm_count=5)
+            return 0
+
+        result = occupancy_max_potential_block_size(
+            0, 0, 0, device_caps=caps, candidate_blocks=[32, 64, 128], callback=dynamic
+        )
+        self.assertEqual(result, {
+            "block_size": 64, "max_occupancy_threads": 1024,
+            "min_grid_size": 32, "candidates_evaluated": 3,
+        })
 
 
 if __name__ == "__main__":

@@ -14,6 +14,17 @@
     result = occupancy_max_potential_block_size(0, 0, 16, device_caps=caps)
     # 每个 SM 可驻留 16 个 96 线程的 block，整个设备需要 128 个 block。
 
+    calls = []
+    result = occupancy_max_potential_block_size(
+        0, 0, 16, device_caps=caps, candidate_blocks=[64, 128, 256],
+        callback=lambda b: 16 * b, callback_calls=calls,
+    )
+    # calls 为 [64, 128, 256]，最佳块大小为 128，最小网格为 96 个 block。
+
+在仓库根目录运行本模块的 CPU 测试，包含固定种子的随机用例和小设备穷举。
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_occupancy_curve_model.py" -v
+
 单个 SM 的驻留数取以下四项的最小值，所有除法均向下取整。
 线程数使用 max_threads_per_sm // block_threads，非法块大小对应 0。
 SLM 用量按静态与动态字节之和计算。默认预算为静态字节加默认动态上限，
@@ -43,6 +54,10 @@ opt-in 总预算等资源不足的查询仍然成功，错误码为 0，驻留�
 搜索默认按 32 的倍数升序枚举，最大化每 SM 驻留线程数 n * block_size，
 并列选较小的 block_size。min_grid_size 为填满所有 SM 的 n * sm_count，
 sm_count 默认为 1。全部无法驻留时选首个候选，网格和驻留线程数均为 0。
+单 block 线程上限小于 32 时须显式传入非空、严格递增的候选列表。
+每次搜索固定使用开始时的设备参数。callback(b) 覆盖固定动态 SLM 用量，
+返回值必须是非 bool 的非负整数。若回调返回非法值，搜索立即抛出 ValueError，
+callback_calls 的记录包含这次调用。
 """
 
 
@@ -209,7 +224,9 @@ def occupancy_max_potential_block_size(
     if callback_calls is not None and not isinstance(callback_calls, list):
         raise ValueError("callback_calls must be a list")
 
-    limit = device_caps["max_threads_per_block"]
+    # A callback may refresh the caller's device information between candidates.
+    caps = device_caps.copy()
+    limit = caps["max_threads_per_block"]
     if candidate_blocks is None:
         candidates = range(32, limit + 1, 32)
     else:
@@ -235,14 +252,14 @@ def occupancy_max_potential_block_size(
             dynamic = callback(b)
         active = max_active_blocks_per_sm(
             static_slm_bytes, dynamic, b, regs_per_thread,
-            use_optin_slm=use_optin_slm, device_caps=device_caps,
+            use_optin_slm=use_optin_slm, device_caps=caps,
         )["num_blocks"]
         threads = active * b
         if threads > best_threads:
             best_size, best_threads, best_blocks = b, threads, active
 
     return {
-        "min_grid_size": best_blocks * device_caps.get("sm_count", 1),
+        "min_grid_size": best_blocks * caps.get("sm_count", 1),
         "block_size": best_size,
         "max_occupancy_threads": best_threads,
         "candidates_evaluated": len(candidates),
