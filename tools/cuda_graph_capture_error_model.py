@@ -7,8 +7,25 @@
     True
     >>> streams.illegal_sync_call("copy")["error_name"]
     'cudaErrorStreamCaptureUnsupported'
+    >>> info = streams.get_capture_info("copy")
+    >>> info["ok"], info["is_capturing"], info["invalidated"]
+    (True, True, True)
     >>> streams.end_capture("copy")["state"]
     'idle'
+    >>> streams.begin_capture("copy", "relaxed")["capture_id"]
+    2
+    >>> streams.record_work("copy", "kernel")["captured"]
+    True
+    >>> streams.end_capture("copy")["graph_ops"]
+    ['kernel']
+
+Run the CPU tests from the repository root with Python 3.13.
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_cuda_graph_capture_error_model.py" -v
+
+The randomized test uses seeds 0 through 1023. Each trace interleaves 48
+calls across three streams and checks every step against a transition table.
+Assertion messages identify the seed, step, stream and action for replay.
 
 The common runtime enum in include/cuda_a770/cuda_types.h defines cudaSuccess
 (0) and cudaErrorInvalidValue (1). It currently omits the stream capture
@@ -25,6 +42,7 @@ table in python/cuda_a770/_cuda_error_model.py.
     cudaErrorStreamCaptureWrongThread  908
 
 Each successful begin allocates the next ID across all streams in this model.
+Modes must be strings equal to "global", "thread_local" or "relaxed".
 Invalid modes and ending an idle stream return cudaErrorInvalidValue (1).
 Repeating begin returns Invalidated and preserves the original session's
 state, ID, mode, operations and first failure reason.
@@ -35,7 +53,9 @@ capture_poisoned. Further syncs and work return Invalidated. An invalidated
 session still has is_capturing=True and retains its mode and ID until end.
 Ending it returns Invalidated with no graph and restores idle immediately.
 All status flags describe the stream after the call, even when end returns
-the ID of the finished session. A successful end returns a detached graph.
+the ID of the finished session. A successful end returns a fresh graph_ops
+list containing the recorded nonempty strings. Querying a known stream
+always succeeds (ok=True, error=0), including during an invalidated session.
 """
 
 from copy import deepcopy
@@ -118,7 +138,7 @@ class CaptureState:
 
     def begin_capture(self, stream: str, mode: str = "global") -> dict:
         session = self._session(stream)
-        if mode not in ("global", "thread_local", "relaxed"):
+        if not isinstance(mode, str) or mode not in ("global", "thread_local", "relaxed"):
             return _result(session, CaptureErrorCodes.cudaErrorInvalidValue)
         if session is not None:
             return _result(session, CaptureErrorCodes.cudaErrorStreamCaptureInvalidated)
@@ -174,10 +194,10 @@ class CaptureState:
 
     def get_capture_info(self, stream: str) -> dict:
         session = self._session(stream)
-        return {
-            "stream": stream,
-            **_status(session),
-            "mode": session.mode if session else None,
-            "capture_id": session.capture_id if session else None,
-            "invalidated_reason": session.invalidated_reason if session else None,
-        }
+        return _result(
+            session,
+            stream=stream,
+            mode=session.mode if session else None,
+            capture_id=session.capture_id if session else None,
+            invalidated_reason=session.invalidated_reason if session else None,
+        )

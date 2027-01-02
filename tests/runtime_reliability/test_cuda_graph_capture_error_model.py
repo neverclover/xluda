@@ -1,6 +1,8 @@
 """CPU-only tests for the stream capture error oracle."""
 
+from collections import UserString
 from pathlib import Path
+import random
 import re
 import runpy
 import unittest
@@ -12,6 +14,28 @@ ROOT = Path(__file__).resolve().parents[2]
 INVALID_VALUE = "cudaErrorInvalidValue"
 UNSUPPORTED = "cudaErrorStreamCaptureUnsupported"
 INVALIDATED = "cudaErrorStreamCaptureInvalidated"
+
+
+# Only state changes and errors need entries. All other calls succeed in place.
+_TRANSITIONS = {
+    ("idle", "begin"): ("capturing", 0),
+    ("capturing", "begin"): ("capturing", 901),
+    ("invalidated", "begin"): ("invalidated", 901),
+    ("invalidated", "record"): ("invalidated", 901),
+    ("capturing", "sync"): ("invalidated", 900),
+    ("invalidated", "sync"): ("invalidated", 901),
+    ("idle", "end"): ("idle", 1),
+    ("capturing", "end"): ("idle", 0),
+    ("invalidated", "end"): ("idle", 901),
+}
+
+
+def _reference_step(states, stream, action):
+    if action == "bad_mode":
+        return 1
+    previous = states[stream]
+    states[stream], error = _TRANSITIONS.get((previous, action), (previous, 0))
+    return error
 
 
 class CaptureCodeTests(unittest.TestCase):
@@ -261,6 +285,95 @@ class CaptureStateTests(unittest.TestCase):
         self.assertState(self.streams.get_capture_info("a"), "invalidated")
         self.assertResult(self.streams.end_capture("a"), "idle", 901, INVALIDATED)
         self.assertIdle("b")
+
+    def test_random_three_stream_traces_match_reference(self):
+        names = ["a", "b", "c"]
+        modes = ("global", "thread_local", "relaxed")
+        for seed in range(1024):
+            rng = random.Random(seed)
+            model = CaptureState(names)
+            expected = dict.fromkeys(names, "idle")
+            calls = {
+                "begin": lambda s: model.begin_capture(s, rng.choice(modes)),
+                "bad_mode": lambda s: model.begin_capture(s, "invalid"),
+                "record": lambda s: model.record_work(s, "kernel"),
+                "sync": model.illegal_sync_call,
+                "end": model.end_capture,
+                "info": model.get_capture_info,
+            }
+            # Guarantee every stream sees every operation, including an invalid
+            # begin, then interleave 30 more random calls before replay.
+            actions = tuple(calls)
+            trace = [(s, action) for s in names for action in actions]
+            trace.extend((rng.choice(names), rng.choice(actions)) for _ in range(30))
+            rng.shuffle(trace)
+            for step, (stream, action) in enumerate(trace):
+                case = (seed, step, stream, action)
+                error = _reference_step(expected, stream, action)
+                result = calls[action](stream)
+                self.assertIs(result["ok"], error == 0, case)
+                self.assertEqual(result["error"], error, case)
+                self.assertIs(result["is_capturing"], expected[stream] != "idle", case)
+                self.assertIs(result["invalidated"], expected[stream] == "invalidated", case)
+                for name, state in expected.items():
+                    info = model.get_capture_info(name)
+                    self.assertIs(info["is_capturing"], state != "idle", (case, name))
+                    self.assertIs(info["invalidated"], state == "invalidated", (case, name))
+
+    def test_equal_graphs_from_separate_captures_have_distinct_lists(self):
+        for ops in ([], ["copy", "kernel"]):
+            with self.subTest(ops=ops):
+                graphs = []
+                for stream in ("a", "b", "a"):
+                    self.streams.begin_capture(stream)
+                    for op in ops:
+                        self.streams.record_work(stream, op)
+                    graph = self.streams.end_capture(stream)["graph_ops"]
+                    self.assertEqual(graph, ops)
+                    for previous in graphs:
+                        self.assertIsNot(graph, previous)
+                    graphs.append(graph)
+                graphs[0].append("caller edit")
+                self.assertEqual(graphs[1:], [ops, ops])
+
+    def test_empty_or_nonadjacent_duplicate_stream_ids_are_rejected(self):
+        for ids in ([], ["a", "", "c"], ["a", "b", ""], ["a", "b", "a"]):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                CaptureState(ids)
+
+    def test_all_method_flags_match_immediate_capture_info(self):
+        for initial in ("idle", "capturing", "invalidated"):
+            for method, args in (
+                ("begin_capture", ()),
+                ("begin_capture", ("bad",)),
+                ("record_work", ("copy",)),
+                ("illegal_sync_call", ()),
+                ("end_capture", ()),
+                ("get_capture_info", ()),
+            ):
+                with self.subTest(initial=initial, method=method, args=args):
+                    model = CaptureState(["a"])
+                    if initial != "idle":
+                        model.begin_capture("a")
+                    if initial == "invalidated":
+                        model.illegal_sync_call("a")
+                    self.assertState(model.get_capture_info("a"), initial)
+                    result = getattr(model, method)("a", *args)
+                    info = model.get_capture_info("a")
+                    self.assertIs(result["is_capturing"], info["is_capturing"])
+                    self.assertIs(result["invalidated"], info["invalidated"])
+
+    def test_info_query_succeeds_even_when_session_is_invalidated(self):
+        self.streams.begin_capture("a")
+        self.streams.illegal_sync_call("a")
+        self.assertResult(self.streams.get_capture_info("a"), "invalidated")
+        self.assertResult(self.streams.end_capture("a"), "idle", 901, INVALIDATED)
+
+    def test_non_string_equal_to_valid_mode_cannot_start_capture(self):
+        result = self.streams.begin_capture("a", UserString("global"))
+        self.assertResult(result, "idle", 1, INVALID_VALUE)
+        self.assertIdle("a")
+        self.assertEqual(self.streams.begin_capture("a")["capture_id"], 1)
 
 
 if __name__ == "__main__":
