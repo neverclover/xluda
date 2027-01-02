@@ -42,8 +42,9 @@ bool fatbin_extract_internal(
     bool& out_is_ocl_marker,
     std::string& out_err);
 
-/* Select preferred PTX entry using CUDA_A770_PTX_TARGET_SM (default 61) */
+/* Select preferred PTX entry: explicit target_sm overload, or legacy effective target for 1-arg. */
 const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& entries);
+const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& entries, int target_sm);
 
 /* PTX -> Intel OpenCL C 2.0 translator */
 bool ptx_translate_internal(

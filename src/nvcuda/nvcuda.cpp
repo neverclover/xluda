@@ -4,6 +4,7 @@
 #include "cuda_a770/a770_ptx_abi.h"
 #include "cuda_a770/a770_log.h"
 #include "cuda_a770/module_load_retry.h"
+#include "cuda_a770/target_sm_abi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -362,7 +363,7 @@ struct NvcudaFunction {
     uint32_t hw_slm_bytes = 0;
     uint32_t dynamic_smem_capacity = 0;
     std::atomic<uint32_t> max_dynamic_smem{0};
-    int preferred_smem_carveout = -1;
+    std::atomic<int> preferred_smem_carveout{-1};
     int cache_config = 0;
     int shared_mem_config = 0;
     uint32_t num_args = 0;
@@ -392,6 +393,11 @@ struct NvcudaModule {
     a770_module_t core_mod = nullptr;
     a770_compiled_module_t ptx_mod = nullptr;
     bool lazy_ptx = false;
+    int selected_target_sm = 0;
+    int target_sm_source = 0;
+    uint32_t selected_ptx_version = 0;
+    uint32_t selected_ptx_arch = 0;
+    uint64_t module_seq = 0;
     char* lazy_ptx_buf = nullptr;
     size_t lazy_ptx_len = 0;
     bool ptx_globals_parsed = false;
@@ -1079,11 +1085,122 @@ int nvcuda_compile_and_load_module_retry(int dev, RawCompileFn&& raw_compile, in
     }
 }
 
+
+struct TargetSmTls {
+    int32_t sm[64];
+    uint64_t token[64];
+    uint32_t depth;
+};
+static_assert(offsetof(TargetSmTls, sm) == 0);
+static_assert(offsetof(TargetSmTls, token) == 256);
+static_assert(offsetof(TargetSmTls, depth) == 768);
+static_assert(sizeof(TargetSmTls) == 776);
+
+thread_local TargetSmTls g_target_tls{};
+std::atomic<uint64_t> g_target_next_token{0};
+std::atomic<uint64_t> g_target_next_module_seq{0};
+std::atomic<uint64_t> g_target_stats[8]{};
+
+int target_tls_push_impl(int32_t target_sm, uint64_t* out_token) {
+    if (!out_token || !a770_inline_valid_explicit_sm(target_sm) || g_target_tls.depth >= 64) return 1;
+    uint64_t cur = g_target_next_token.load(std::memory_order_relaxed);
+    uint64_t next_val = 0;
+    for (;;) {
+        if (cur == UINT64_MAX) return 1;
+        next_val = cur + 1;
+        if (g_target_next_token.compare_exchange_weak(cur, next_val, std::memory_order_relaxed, std::memory_order_relaxed)) break;
+    }
+    const uint32_t d = g_target_tls.depth;
+    g_target_tls.sm[d] = target_sm;
+    g_target_tls.token[d] = next_val;
+    g_target_tls.depth = d + 1;
+    *out_token = next_val;
+    return 0;
+}
+
+int target_tls_pop_impl(uint64_t token) {
+    const uint32_t d = g_target_tls.depth;
+    if (token == 0 || d == 0 || g_target_tls.token[d - 1] != token) return 1;
+    g_target_tls.depth = d - 1;
+    return 0;
+}
+
+int target_tls_current_impl(int32_t* out_sm, uint32_t* out_depth) {
+    if (!out_sm && !out_depth) return 1;
+    const uint32_t d = g_target_tls.depth;
+    if (out_sm) *out_sm = (d == 0) ? 0 : g_target_tls.sm[d - 1];
+    if (out_depth) *out_depth = d;
+    return 0;
+}
+
+int target_resolve_sm_pure_impl(
+    int32_t explicit_sm, int32_t has_explicit, int32_t env_sm, int32_t has_env,
+    int32_t tls_sm, int32_t has_tls, int32_t cc_sm, int32_t* out_sm, int32_t* out_source)
+{
+    if (!out_sm || !out_source) return 1;
+    if ((has_explicit != 0 && has_explicit != 1) ||
+        (has_env != 0 && has_env != 1) ||
+        (has_tls != 0 && has_tls != 1)) return 1;
+    if (cc_sm <= 0) return 1;
+    if (has_explicit && !a770_inline_valid_explicit_sm(explicit_sm)) return 1;
+    if (has_tls && !a770_inline_valid_explicit_sm(tls_sm)) return 1;
+
+    int32_t sm = cc_sm;
+    int32_t source = 4;
+    if (has_explicit) {
+        sm = explicit_sm;
+        source = 1;
+    } else if (has_env) {
+        sm = env_sm;
+        source = 2;
+    } else if (has_tls) {
+        sm = tls_sm;
+        source = 3;
+    }
+    *out_sm = sm;
+    *out_source = source;
+    return 0;
+}
+
+struct ScopedTargetSm {
+    uint32_t entry_depth = 0;
+    uint64_t token = 0;
+    bool armed = false;
+    explicit ScopedTargetSm(int32_t target_sm) noexcept {
+        entry_depth = g_target_tls.depth;
+        if (target_tls_push_impl(target_sm, &token) == 0) armed = true;
+    }
+    ~ScopedTargetSm() noexcept {
+        if (armed && g_target_tls.depth != entry_depth) {
+            g_target_tls.depth = entry_depth;
+        }
+    }
+    ScopedTargetSm(const ScopedTargetSm&) = delete;
+    ScopedTargetSm& operator=(const ScopedTargetSm&) = delete;
+};
+
 /* Module loading from PTX / fatbin / ELF */
-CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule* out_mod) {
+CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule* out_mod, int32_t explicit_target_sm = 0) {
     if (!data || size == 0 || !out_mod) return CUDA_ERROR_INVALID_VALUE;
     if (!is_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
+    if (explicit_target_sm != 0 && !a770_inline_valid_explicit_sm(explicit_target_sm)) return CUDA_ERROR_INVALID_VALUE;
 
+    const int32_t has_explicit = explicit_target_sm > 0 ? 1 : 0;
+    const std::string raw_env = a770::read_process_env("CUDA_A770_PTX_TARGET_SM");
+    int env_sm_parsed = 0;
+    const int32_t has_env = (!raw_env.empty() && a770::parse_sm_string(raw_env, env_sm_parsed)) ? 1 : 0;
+    int32_t tls_sm = 0;
+    uint32_t tls_depth = 0;
+    target_tls_current_impl(&tls_sm, &tls_depth);
+    const int32_t cc_sm = a770::effective_compute_cap_sm();
+    int32_t sel_sm = 0, source = 0;
+    g_target_stats[0].fetch_add(1, std::memory_order_relaxed);
+    if (target_resolve_sm_pure_impl(explicit_target_sm, has_explicit, env_sm_parsed, has_env,
+                                    tls_sm, tls_depth != 0 ? 1 : 0, cc_sm, &sel_sm, &source) != 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    int32_t mod_ptx_ver = 0, mod_ptx_arch = 0;
     /* Try extracting PTX first: large or multi-entry fatbins (e.g. ggml-cuda.dll)
      * defer compilation to cuModuleGetFunction via single-entry PTX slicing. */
     char err_buf[4096]{};
@@ -1091,27 +1208,46 @@ CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule
         char* ptx_buf = nullptr;
         size_t ptx_len = 0;
         int has_sass_only = 0;
-        int ex_rc = a770_fatbin_extract_ptx(data, size, &ptx_buf, &ptx_len, &has_sass_only, err_buf, sizeof(err_buf));
-        if (ex_rc == 0 && ptx_buf && ptx_len > 0 && !is_ocl_marker_text(ptx_buf, ptx_len)) {
-            bool use_lazy = (ptx_len > 65536u);
+        int ex_rc = a770_fatbin_extract_ptx_for_target(data, size, sel_sm, &ptx_buf, &ptx_len, &has_sass_only, err_buf, sizeof(err_buf));
+        if (ex_rc == 0 && ptx_buf && ptx_len > 0) {
+            if (!is_ocl_marker_text(ptx_buf, ptx_len)) {
+                (void)a770_ptx_parse_metadata(ptx_buf, ptx_len, &mod_ptx_ver, &mod_ptx_arch);
+            }
+            bool use_lazy = false;
             uint32_t entry_cnt = 0;
-            if (!use_lazy) {
-                entry_cnt = a770_ptx_count_entries(ptx_buf, ptx_len);
-                use_lazy = (entry_cnt > 4u);
+            if (!is_ocl_marker_text(ptx_buf, ptx_len)) {
+                use_lazy = (ptx_len > 65536u);
+                if (!use_lazy) {
+                    entry_cnt = a770_ptx_count_entries(ptx_buf, ptx_len);
+                    use_lazy = (entry_cnt > 4u);
+                }
             }
             if (use_lazy) {
+                const uint64_t seq = g_target_next_module_seq.fetch_add(1, std::memory_order_relaxed) + 1;
                 auto* mod = new NvcudaModule();
                 mod->device = dev;
                 mod->lazy_ptx = true;
+                mod->selected_target_sm = sel_sm;
+                mod->target_sm_source = source;
+                mod->selected_ptx_version = static_cast<uint32_t>(mod_ptx_ver > 0 ? mod_ptx_ver : 0);
+                mod->selected_ptx_arch = static_cast<uint32_t>(mod_ptx_arch > 0 ? mod_ptx_arch : 0);
+                mod->module_seq = seq;
                 mod->lazy_ptx_buf = ptx_buf;
                 mod->lazy_ptx_len = ptx_len;
                 {
                     std::unique_lock<std::shared_mutex> lk(g_mod_mtx);
                     g_modules.insert(mod);
                 }
+                g_target_stats[1].fetch_add(1, std::memory_order_relaxed);
                 *out_mod = mod;
                 A770_TRACE("Module loaded LAZY (%p): dev=%d src=%zu ptx=%zu entries=%u",
                            mod, dev, size, ptx_len, entry_cnt);
+                if (a770::read_process_env("CUDA_A770_TARGET_SM_TRACE") == "1") {
+                    std::fprintf(stderr,
+                                 "XLUDA_TARGET module=%llu target_sm=%d source=%d ptx_arch=%u ptx_ver=%u lazy=%d\n",
+                                 static_cast<unsigned long long>(seq), sel_sm, source,
+                                 mod->selected_ptx_arch, mod->selected_ptx_version, 1);
+                }
                 return CUDA_SUCCESS;
             }
         }
@@ -1129,9 +1265,9 @@ CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule
     int rc = nvcuda_compile_and_load_module_retry(
         dev,
         [&](bool force, a770_compiled_module_t* out_m, char* ebuf, size_t ecap) -> int {
-            return a770_ptx_compile_image_ex(data, size, ocloc_dev ? ocloc_dev : "dg2", 0, nullptr,
-                                             out_m, ebuf, ecap,
-                                             force ? A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE : 0);
+            return a770_ptx_compile_image_for_target(data, size, ocloc_dev ? ocloc_dev : "dg2", 0, nullptr,
+                                                     sel_sm, out_m, ebuf, ecap,
+                                                     force ? A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE : 0);
         },
         CUDA_ERROR_NO_BINARY_FOR_GPU, &ptx_mod, &core_mod);
     if (rc != 0) {
@@ -1139,16 +1275,29 @@ CUresult load_module_from_bytes(int dev, const void* data, size_t size, CUmodule
         return rc;
     }
 
+    const uint64_t seq = g_target_next_module_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     auto* mod = new NvcudaModule();
     mod->device = dev;
     mod->core_mod = core_mod;
     mod->ptx_mod = ptx_mod;
+    mod->selected_target_sm = sel_sm;
+    mod->target_sm_source = source;
+    mod->selected_ptx_version = static_cast<uint32_t>(mod_ptx_ver > 0 ? mod_ptx_ver : 0);
+    mod->selected_ptx_arch = static_cast<uint32_t>(mod_ptx_arch > 0 ? mod_ptx_arch : 0);
+    mod->module_seq = seq;
 
     {
         std::unique_lock<std::shared_mutex> lk(g_mod_mtx);
         g_modules.insert(mod);
     }
+    g_target_stats[1].fetch_add(1, std::memory_order_relaxed);
     *out_mod = mod;
+    if (a770::read_process_env("CUDA_A770_TARGET_SM_TRACE") == "1") {
+        std::fprintf(stderr,
+                     "XLUDA_TARGET module=%llu target_sm=%d source=%d ptx_arch=%u ptx_ver=%u lazy=%d\n",
+                     static_cast<unsigned long long>(seq), sel_sm, source,
+                     mod->selected_ptx_arch, mod->selected_ptx_version, 0);
+    }
     size_t bin_size = 0;
     { const void* _bd = nullptr; int _bi = 0; a770_compiled_get_binary(ptx_mod, &_bd, &bin_size, &_bi); }
     A770_TRACE("Module loaded (%p): dev=%d src=%zu bin=%zu cache_hit=%d kernels=%u",
@@ -4042,27 +4191,40 @@ CUresult cuKernelSetAttribute(int attrib, int val, CUkernel kernel, CUdevice dev
 CUresult cuFuncGetAttribute(int* pi, int attrib, CUfunction hfunc) {
     if (!pi) return CUDA_ERROR_INVALID_VALUE;
     if (!is_live_func(hfunc)) return CUDA_ERROR_INVALID_HANDLE;
+    if (attrib < 0 || attrib > CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT) {
+        g_target_stats[4].fetch_add(1, std::memory_order_relaxed);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     auto* fn = static_cast<NvcudaFunction*>(hfunc);
     if (attrib == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK || attrib == CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES ||
         attrib == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES || attrib == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES) {
         const CUresult r = ensure_lazy_func_compiled(fn);
         if (r != CUDA_SUCCESS) return r;
     }
+    int32_t result = 0;
     switch (attrib) {
-    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: *pi = static_cast<int>(fn->max_wg_size ? fn->max_wg_size : 1024); break;
-    case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: *pi = static_cast<int>(fn->local_mem_bytes); break;
-    case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: *pi = 0; break;
-    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: *pi = static_cast<int>(fn->private_mem_bytes + fn->spill_mem_bytes); break;
-    case CU_FUNC_ATTRIBUTE_NUM_REGS: *pi = 32; break;
-    case CU_FUNC_ATTRIBUTE_PTX_VERSION: *pi = 80; break;
-    case CU_FUNC_ATTRIBUTE_BINARY_VERSION: *pi = 86; break;
-    case CU_FUNC_ATTRIBUTE_CACHE_MODE_CA: *pi = 0; break;
-    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
-        *pi = static_cast<int>(fn->max_dynamic_smem.load(std::memory_order_relaxed));
+    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: result = static_cast<int32_t>(fn->max_wg_size ? fn->max_wg_size : 1024); break;
+    case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: result = static_cast<int32_t>(fn->local_mem_bytes); break;
+    case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES: result = 0; break;
+    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:
+        result = static_cast<int32_t>(static_cast<uint32_t>(fn->private_mem_bytes) + static_cast<uint32_t>(fn->spill_mem_bytes));
         break;
-    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: *pi = fn->preferred_smem_carveout; break;
-    default: *pi = 0; break;
+    case CU_FUNC_ATTRIBUTE_NUM_REGS: result = 32; break;  // Synthetic compat placeholder: L0 exposes no register count.
+    case CU_FUNC_ATTRIBUTE_PTX_VERSION:
+        result = fn->module->selected_ptx_version ? static_cast<int32_t>(fn->module->selected_ptx_version) : 80;
+        break;
+    case CU_FUNC_ATTRIBUTE_BINARY_VERSION: result = a770::kDefaultComputeCapSm; break;
+    case CU_FUNC_ATTRIBUTE_CACHE_MODE_CA: result = 0; break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES:
+        result = static_cast<int32_t>(fn->max_dynamic_smem.load(std::memory_order_relaxed));
+        break;
+    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
+        result = fn->preferred_smem_carveout.load(std::memory_order_relaxed);
+        break;
+    default:
+        return CUDA_ERROR_INVALID_VALUE;
     }
+    *pi = result;
     return CUDA_SUCCESS;
 }
 
@@ -4076,15 +4238,78 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
         if (r != CUDA_SUCCESS) return r;
         const auto bytes = static_cast<uint32_t>(value);
         if (static_cast<uint64_t>(bytes) + fn->local_mem_bytes > fn->hw_slm_bytes) {
+            A770_WARN("cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES): bytes=%u static_slm=%u hw_slm=%u",
+                      bytes, fn->local_mem_bytes, fn->hw_slm_bytes);
             return CUDA_ERROR_INVALID_VALUE;
         }
         fn->max_dynamic_smem.store(bytes, std::memory_order_relaxed);
-        break;
+        return CUDA_SUCCESS;
     }
-    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: fn->preferred_smem_carveout = value; break;
-    default: break;
+    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
+        if (value != -1 && (value < 0 || value > 100)) return CUDA_ERROR_INVALID_VALUE;
+        fn->preferred_smem_carveout.store(value, std::memory_order_relaxed);
+        return CUDA_SUCCESS;
+    default:
+        g_target_stats[4].fetch_add(1, std::memory_order_relaxed);
+        return CUDA_ERROR_INVALID_VALUE;
     }
-    return CUDA_SUCCESS;
+}
+
+extern "C" __declspec(dllexport) int a770_target_tls_push(int32_t target_sm, uint64_t* out_token) {
+    return target_tls_push_impl(target_sm, out_token);
+}
+extern "C" __declspec(dllexport) int a770_target_tls_pop(uint64_t token) {
+    return target_tls_pop_impl(token);
+}
+extern "C" __declspec(dllexport) int a770_target_tls_current(int32_t* out_sm, uint32_t* out_depth) {
+    return target_tls_current_impl(out_sm, out_depth);
+}
+extern "C" __declspec(dllexport) int a770_target_resolve_sm_pure(
+    int32_t explicit_sm, int32_t has_explicit, int32_t env_sm, int32_t has_env,
+    int32_t tls_sm, int32_t has_tls, int32_t cc_sm, int32_t* out_sm, int32_t* out_source) {
+    return target_resolve_sm_pure_impl(explicit_sm, has_explicit, env_sm, has_env,
+                                       tls_sm, has_tls, cc_sm, out_sm, out_source);
+}
+extern "C" __declspec(dllexport) int a770_target_validate_launch_slm_pure(
+    uint32_t static_slm, uint32_t dyn_smem, uint32_t max_dynamic_smem, uint32_t hw_slm) {
+    return a770_inline_validate_launch_slm(static_slm, dyn_smem, max_dynamic_smem, hw_slm);
+}
+extern "C" __declspec(dllexport) int a770_target_validate_launch_attrs_pure(
+    const void* attrs, uint32_t num_attrs) {
+    return a770_inline_validate_launch_attrs(attrs, num_attrs, nullptr);
+}
+extern "C" __declspec(dllexport) CUresult a770_nvcuda_module_load_data_for_target(
+    CUmodule* module, const void* image, size_t size, int32_t target_sm) {
+    if (!module || !image || size == 0) return CUDA_ERROR_INVALID_VALUE;
+    if (target_sm != 0 && !a770_inline_valid_explicit_sm(target_sm)) return CUDA_ERROR_INVALID_VALUE;
+    return load_module_from_bytes(current_device(), image, size, module, target_sm);
+}
+extern "C" __declspec(dllexport) int a770_target_get_module_info_v1(
+    void* mod_handle, a770_target_module_info_v1* out, uint32_t out_size) {
+    if (!out || out_size < sizeof(a770_target_module_info_v1)) return 1;
+    if (!is_live_module(static_cast<CUmodule>(mod_handle))) return 400;
+    a770_target_module_info_v1 tmp{};
+    {
+        std::shared_lock<std::shared_mutex> lk(g_mod_mtx);
+        auto* m = static_cast<NvcudaModule*>(mod_handle);
+        if (g_modules.find(m) == g_modules.end()) return 400;
+        tmp.module_seq = m->module_seq;
+        tmp.struct_size = static_cast<uint32_t>(sizeof(a770_target_module_info_v1));
+        tmp.selected_target_sm = static_cast<uint32_t>(m->selected_target_sm);
+        tmp.target_sm_source = static_cast<uint32_t>(m->target_sm_source);
+        tmp.selected_ptx_version = m->selected_ptx_version;
+        tmp.selected_ptx_arch = m->selected_ptx_arch;
+        tmp.lazy_ptx = m->lazy_ptx ? 1u : 0u;
+    }
+    *out = tmp;
+    return 0;
+}
+extern "C" __declspec(dllexport) int a770_target_get_stats_v1(uint64_t* out8, uint32_t count) {
+    if (!out8 || count < 8u) return 1;
+    uint64_t tmp[8];
+    for (int i = 0; i < 8; ++i) tmp[i] = g_target_stats[i].load(std::memory_order_relaxed);
+    for (int i = 0; i < 8; ++i) out8[i] = tmp[i];
+    return 0;
 }
 
 CUresult cuFuncSetCacheConfig(CUfunction hfunc, int config) {
@@ -4117,12 +4342,13 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
     a770_compiled_module_t sub_ptx_mod = nullptr;
     a770_module_t sub_core_mod = nullptr;
     char err_buf[4096]{};
+    g_target_stats[2].fetch_add(1, std::memory_order_relaxed);
     int rc = nvcuda_compile_and_load_module_retry(
         mod->device,
         [&](bool force, a770_compiled_module_t* out_m, char* ebuf, size_t ecap) -> int {
-            return a770_ptx_compile_single_entry_ex(
+            return a770_ptx_compile_single_entry_for_target(
                 mod->lazy_ptx_buf, mod->lazy_ptx_len, fn->name.c_str(),
-                ocloc_dev ? ocloc_dev : "dg2", nullptr, out_m, ebuf, ecap,
+                ocloc_dev ? ocloc_dev : "dg2", nullptr, mod->selected_target_sm, out_m, ebuf, ecap,
                 force ? A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE : 0);
         },
         CUDA_ERROR_INVALID_PTX, &sub_ptx_mod, &sub_core_mod);
@@ -4161,6 +4387,7 @@ static CUresult ensure_lazy_func_compiled(NvcudaFunction* fn) {
     fn->synced_globals_gen = 0;
     fn->core_kernel = core_kernel;
     fn->compiled.store(true, std::memory_order_release);
+    g_target_stats[3].fetch_add(1, std::memory_order_relaxed);
     size_t bin_size = 0;
     { const void* _bd = nullptr; int _bi = 0; a770_compiled_get_binary(sub_ptx_mod, &_bd, &bin_size, &_bi); }
     A770_TRACE("Lazy kernel compiled (%p): mod=%p name='%s' bin=%zu cache_hit=%d",
@@ -4186,8 +4413,9 @@ CUresult cuLaunchKernel(
     auto* fn = static_cast<NvcudaFunction*>(f);
     CUresult comp_r = ensure_lazy_func_compiled(fn);
     if (comp_r != CUDA_SUCCESS) return comp_r;
-    if (sharedMemBytes > fn->max_dynamic_smem.load(std::memory_order_relaxed) ||
-        static_cast<uint64_t>(sharedMemBytes) + fn->local_mem_bytes > fn->hw_slm_bytes) {
+    if (a770_inline_validate_launch_slm(fn->local_mem_bytes, sharedMemBytes,
+                                        fn->max_dynamic_smem.load(std::memory_order_relaxed), fn->hw_slm_bytes)) {
+        g_target_stats[5].fetch_add(1, std::memory_order_relaxed);
         return CUDA_ERROR_INVALID_VALUE;
     }
 
@@ -4247,6 +4475,13 @@ CUresult cuLaunchKernel(
 
 CUresult cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction f, void** kernelParams, void** extra) {
     if (!config) return CUDA_ERROR_INVALID_VALUE;
+    uint32_t hint_n = 0;
+    const int arc = a770_inline_validate_launch_attrs(config->attrs, config->numAttrs, &hint_n);
+    if (arc != 0) {
+        g_target_stats[6].fetch_add(1, std::memory_order_relaxed);
+        return static_cast<CUresult>(arc);
+    }
+    g_target_stats[7].fetch_add(static_cast<uint64_t>(hint_n), std::memory_order_relaxed);
     return cuLaunchKernel(
         f,
         config->gridDimX, config->gridDimY, config->gridDimZ,

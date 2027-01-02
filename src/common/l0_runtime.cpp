@@ -580,6 +580,7 @@ struct a770_kernel_s {
     uint32_t last_bz = 0;
     bool group_size_set = false;
     uint32_t indirect_flags_applied = 0;
+    uint32_t cached_local_mem_bytes = 0;
     uint64_t arg_cache_epoch = 0;
     CachedArgSlot arg_cache[kMaxCachedArgs]{};
     bool dyn_smem_set = false;
@@ -3755,6 +3756,14 @@ A770_CORE_API int a770_module_get_kernel(a770_module_t mod, const char* name, a7
         return ze_to_status(res);
     }
 
+    ze_kernel_properties_t kprops = {};
+    kprops.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+    ze_result_t kpres = zeKernelGetProperties(hk, &kprops);
+    if (kpres != ZE_RESULT_SUCCESS) {
+        zeKernelDestroy(hk);
+        return ze_to_status(kpres);
+    }
+
     auto& rt = Runtime::instance();
     DeviceState* dev = rt.get_device(mod->device_index);
     uint32_t init_flags = compute_desired_indirect_flags(dev, mod);
@@ -3773,6 +3782,7 @@ A770_CORE_API int a770_module_get_kernel(a770_module_t mod, const char* name, a7
     k->ze_kernel = hk;
     copy_cstr(k->name, sizeof(k->name), name);
     k->indirect_flags_applied = init_flags;
+    k->cached_local_mem_bytes = kprops.localMemSize;
     *out_kernel = k;
     return CUDA_SUCCESS;
 }
@@ -3866,6 +3876,12 @@ static int set_kernel_launch_state_locked(
     uint32_t bx, uint32_t by, uint32_t bz, uint32_t shared_mem_bytes,
     const void* const* arg_ptrs, const size_t* arg_sizes,
     uint32_t num_args, int has_dynamic_smem_arg) {
+    const uint64_t hw_slm_limit = (dev && dev->info.local_mem_size)
+        ? static_cast<uint64_t>(dev->info.local_mem_size) : 65536ull;
+    const uint64_t static_slm = static_cast<uint64_t>(kernel->cached_local_mem_bytes);
+    if (static_slm > hw_slm_limit || static_cast<uint64_t>(shared_mem_bytes) + static_slm > hw_slm_limit) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     uint32_t desired_indirect = compute_desired_indirect_flags(dev, kernel->mod);
     uint32_t missing_indirect = desired_indirect & ~kernel->indirect_flags_applied;
     if (missing_indirect != 0) {

@@ -1593,12 +1593,13 @@ static bool is_lower_hex64(const char* s) {
 
 extern "C" {
 
-A770_PTX_API int a770_ptx_compile_image_ex(
+A770_PTX_API int a770_ptx_compile_image_for_target(
     const void* image,
     size_t image_size,
     const char* device_name,
     int is_opencl_source,
     const char* extra_options,
+    int32_t target_sm,
     a770_compiled_module_t* out_mod,
     char* err_buf,
     size_t err_buf_size,
@@ -1617,6 +1618,7 @@ A770_PTX_API int a770_ptx_compile_image_ex(
     const char* dev = (device_name && device_name[0] != '\0') ? device_name : "dg2";
     const char* ext = extra_options ? extra_options : "";
     int fp64_mode = a770::fp64_fast_mode() ? 1 : 0;
+    const int eff_target_sm = (target_sm != 0) ? target_sm : a770::get_effective_ptx_target_sm();
 
     /* Compute effective size if caller passed 0 (null-terminated text or wrapper) */
     size_t hash_size = image_size;
@@ -1634,14 +1636,13 @@ A770_PTX_API int a770_ptx_compile_image_ex(
     std::unique_lock<std::mutex> shard_lk;
     const bool force_recompile = (flags & A770_PTX_COMPILE_FLAG_FORCE_RECOMPILE) != 0;
     if (can_cache) {
-        int target_sm = a770::get_effective_ptx_target_sm();
         const std::string& build_fp = a770::get_build_translator_fingerprint();
         const std::string& compiler_fp = a770::get_compiler_fingerprint();
         const std::string& driver_fp = a770::get_driver_fingerprint();
         const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
         cache_key = a770::compute_module_cache_key(
             "a770_ptx_v4", build_fp, compiler_fp, driver_fp, is_opencl_source, fp64_mode,
-            target_sm, dev, ext, salt_str, image, hash_size);
+            eff_target_sm, dev, ext, salt_str, image, hash_size);
         cache_path = cache_dir + cache_key + ".a770bin";
         shard_lk = std::unique_lock<std::mutex>(a770::cache_shard_mutex(cache_key));
 
@@ -1683,20 +1684,19 @@ A770_PTX_API int a770_ptx_compile_image_ex(
             ocl_text.assign(reinterpret_cast<const char*>(image), len);
             a770::parse_ocl_kernel_meta(ocl_text, kernels);
         } else {
-            /* Select preferred SM PTX entry (default CUDA_A770_PTX_TARGET_SM=61) */
-            const a770::FatbinPtxEntry* best = a770::select_best_ptx_entry(entries);
+            /* Select preferred SM PTX entry using resolved eff_target_sm */
+            const a770::FatbinPtxEntry* best = a770::select_best_ptx_entry(entries, eff_target_sm);
             ptx_text = best->ptx;
 
             /* If caller passed image_size==0 (e.g., __fatBinC_Wrapper_t), hash extracted PTX now! */
             if (!can_cache && !ptx_text.empty()) {
-                int target_sm = a770::get_effective_ptx_target_sm();
                 const std::string& build_fp = a770::get_build_translator_fingerprint();
                 const std::string& compiler_fp = a770::get_compiler_fingerprint();
                 const std::string& driver_fp = a770::get_driver_fingerprint();
                 const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
                 cache_key = a770::compute_module_cache_key(
                     "a770_ptx_unwrap_v4", build_fp, compiler_fp, driver_fp, is_opencl_source, fp64_mode,
-                    target_sm, dev, ext, salt_str, ptx_text.data(), ptx_text.size());
+                    eff_target_sm, dev, ext, salt_str, ptx_text.data(), ptx_text.size());
                 cache_path = cache_dir + cache_key + ".a770bin";
                 can_cache = true;
                 shard_lk = std::unique_lock<std::mutex>(a770::cache_shard_mutex(cache_key));
@@ -1764,6 +1764,14 @@ A770_PTX_API int a770_ptx_compile_image_ex(
 
     *out_mod = mod;
     return 0;
+}
+
+A770_PTX_API int a770_ptx_compile_image_ex(
+    const void* image, size_t image_size, const char* device_name, int is_opencl_source,
+    const char* extra_options, a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size, int flags)
+{
+    return a770_ptx_compile_image_for_target(image, image_size, device_name, is_opencl_source,
+                                             extra_options, 0, out_mod, err_buf, err_buf_size, flags);
 }
 
 A770_PTX_API int a770_ptx_compile_image(
@@ -1959,12 +1967,13 @@ A770_PTX_API uint32_t a770_ptx_count_entries(
     return a770::ptx_count_entries_internal(ptx_text, ptx_len);
 }
 
-A770_PTX_API int a770_ptx_compile_single_entry_ex(
+A770_PTX_API int a770_ptx_compile_single_entry_for_target(
     const char* ptx_text,
     size_t ptx_len,
     const char* entry_name,
     const char* device_name,
     const char* extra_options,
+    int32_t target_sm,
     a770_compiled_module_t* out_mod,
     char* err_buf,
     size_t err_buf_size,
@@ -1996,7 +2005,7 @@ A770_PTX_API int a770_ptx_compile_single_entry_ex(
     const char* dev = (device_name && device_name[0] != '\0') ? device_name : "dg2";
     const char* ext = extra_options ? extra_options : "";
     int fp64_mode = a770::fp64_fast_mode() ? 1 : 0;
-    int target_sm = a770::get_effective_ptx_target_sm();
+    const int eff_target_sm = (target_sm != 0) ? target_sm : a770::get_effective_ptx_target_sm();
     const std::string& build_fp = a770::get_build_translator_fingerprint();
     const std::string salt_str = a770::env_str("CUDA_A770_CACHE_SALT", "");
 
@@ -2008,7 +2017,7 @@ A770_PTX_API int a770_ptx_compile_single_entry_ex(
         const std::string& driver_fp = a770::get_driver_fingerprint();
         cache_key = a770::compute_module_cache_key(
             "a770_ptx_single_v4", build_fp, compiler_fp, driver_fp, 0, fp64_mode,
-            target_sm, dev, ext, salt_str, sliced_ptx.data(), sliced_ptx.size());
+            eff_target_sm, dev, ext, salt_str, sliced_ptx.data(), sliced_ptx.size());
         cache_path = cache_dir + cache_key + ".a770bin";
     }
     std::unique_lock<std::mutex> shard_lk(a770::cache_shard_mutex(cache_key));
@@ -2081,6 +2090,14 @@ A770_PTX_API int a770_ptx_compile_single_entry_ex(
 
     *out_mod = mod;
     return 0;
+}
+
+A770_PTX_API int a770_ptx_compile_single_entry_ex(
+    const char* ptx_text, size_t ptx_len, const char* entry_name, const char* device_name,
+    const char* extra_options, a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size, int flags)
+{
+    return a770_ptx_compile_single_entry_for_target(ptx_text, ptx_len, entry_name, device_name,
+                                                    extra_options, 0, out_mod, err_buf, err_buf_size, flags);
 }
 
 A770_PTX_API int a770_ptx_compile_single_entry(

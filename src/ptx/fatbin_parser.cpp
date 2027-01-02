@@ -920,8 +920,11 @@ int get_effective_ptx_target_sm() {
 }
 
 const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& entries) {
+    return select_best_ptx_entry(entries, get_effective_ptx_target_sm());
+}
+
+const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& entries, int target_sm) {
     if (entries.empty()) return nullptr;
-    const int target_sm = get_effective_ptx_target_sm();
 
     /* Priority:
      * 1. Exact match arch == target_sm (highest ptx_ver)
@@ -962,9 +965,10 @@ const FatbinPtxEntry* select_best_ptx_entry(const std::vector<FatbinPtxEntry>& e
  * Public C ABI
  * ============================================================================ */
 
-extern "C" A770_PTX_API int a770_fatbin_extract_ptx(
+extern "C" A770_PTX_API int a770_fatbin_extract_ptx_for_target(
     const void* image,
     size_t image_size,
+    int32_t target_sm,
     char** out_ptx,
     size_t* out_ptx_len,
     int* out_has_sass_only,
@@ -1002,8 +1006,8 @@ extern "C" A770_PTX_API int a770_fatbin_extract_ptx(
         return 0;
     }
 
-    /* Select the preferred SM PTX entry. */
-    const a770::FatbinPtxEntry* best = a770::select_best_ptx_entry(entries);
+    const int eff_target_sm = (target_sm != 0) ? target_sm : a770::get_effective_ptx_target_sm();
+    const a770::FatbinPtxEntry* best = a770::select_best_ptx_entry(entries, eff_target_sm);
 
     if (out_ptx) {
         char* buf = static_cast<char*>(std::malloc(best->ptx.size() + 1));
@@ -1019,4 +1023,245 @@ extern "C" A770_PTX_API int a770_fatbin_extract_ptx(
         *out_ptx_len = best->ptx.size();
     }
     return 0;
+}
+
+extern "C" A770_PTX_API int a770_fatbin_extract_ptx(
+    const void* image,
+    size_t image_size,
+    char** out_ptx,
+    size_t* out_ptx_len,
+    int* out_has_sass_only,
+    char* err_buf,
+    size_t err_buf_size)
+{
+    return a770_fatbin_extract_ptx_for_target(image, image_size, 0,
+                                              out_ptx, out_ptx_len, out_has_sass_only,
+                                              err_buf, err_buf_size);
+}
+
+namespace {
+
+bool a770_meta_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+bool a770_meta_dir_next(char c) {
+    return a770_meta_ws(c) || c == ',' || c == ';';
+}
+
+uint64_t a770_meta_decimal_field(const std::string& s, size_t b, size_t e) {
+    size_t i = b;
+    while (i < e && s[i] == '0') ++i;
+    const size_t sig = e - i;
+    if (sig == 0) return 0;
+    if (sig > 10) return 2147483648ULL;
+    uint64_t v = 0;
+    for (; i < e; ++i) v = v * 10ULL + static_cast<uint64_t>(s[i] - '0');
+    return v;
+}
+
+// Visible text matching oracle _visible_ptx: strip one leading UTF-8 BOM, cut at first NUL,
+// mask line comments -> ' ', block comments -> '\n' (if multiline) or ' ', strings -> '""'.
+std::string a770_visible_ptx_copy(const char* data, size_t len) {
+    size_t start = 0;
+    if (len >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF) {
+        start = 3;
+    }
+    size_t n = len - start;
+    size_t nul = 0;
+    while (nul < n && data[start + nul] != '\0') ++nul;
+    const size_t end_all = start + nul;
+
+    std::string vis;
+    vis.reserve(nul);
+    size_t i = start;
+    while (i < end_all) {
+        const char c = data[i];
+        if (c == '/' && i + 1 < end_all && data[i + 1] == '/') {
+            size_t j = i + 2;
+            while (j < end_all && data[j] != '\r' && data[j] != '\n') ++j;
+            vis.push_back(' ');
+            i = j;
+            continue;
+        }
+        if (c == '/' && i + 1 < end_all && data[i + 1] == '*') {
+            size_t j = i + 2;
+            bool closed = false;
+            while (j + 1 < end_all) {
+                if (data[j] == '*' && data[j + 1] == '/') {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                ++j;
+            }
+            if (!closed) j = end_all;
+            bool multiline = false;
+            for (size_t k = i; k < j; ++k) {
+                if (data[k] == '\n' || data[k] == '\r') {
+                    multiline = true;
+                    break;
+                }
+            }
+            vis.push_back(multiline ? '\n' : ' ');
+            i = j;
+            continue;
+        }
+        if (c == '"') {
+            size_t j = i + 1;
+            bool closed = false;
+            while (j < end_all) {
+                if (data[j] == '\\' && j + 1 < end_all) {
+                    j += 2;
+                    continue;
+                }
+                if (data[j] == '"') {
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                ++j;
+            }
+            if (closed) {
+                vis.push_back('"');
+                vis.push_back('"');
+                i = j;
+                continue;
+            }
+        }
+        vis.push_back(c);
+        ++i;
+    }
+    return vis;
+}
+
+void a770_parse_ptx_meta_impl(const char* data, size_t len, int32_t& out_ver, int32_t& out_arch) {
+    int32_t ver = 0;
+    int32_t arch = 0;
+    const std::string vis = a770_visible_ptx_copy(data, len);
+    const size_t nv = vis.size();
+
+    // First _VERSION_DIRECTIVE: (?<!\S)\.version(?=[\s,;]|\Z), take first only
+    size_t search = 0;
+    while (search + 8 <= nv) {
+        size_t p = vis.find(".version", search);
+        if (p == std::string::npos) break;
+        bool prev_ok = (p == 0) || a770_meta_ws(vis[p - 1]);
+        size_t after = p + 8;
+        bool next_ok = (after == nv) || a770_meta_dir_next(vis[after]);
+        if (prev_ok && next_ok) {
+            // _VERSION_FIELDS anchored at after: [ \t]+([0-9]+)(?:\.([0-9]*))?
+            size_t q = after;
+            while (q < nv && (vis[q] == ' ' || vis[q] == '\t')) ++q;
+            if (q < nv && vis[q] >= '0' && vis[q] <= '9') {
+                size_t maj_b = q;
+                while (q < nv && vis[q] >= '0' && vis[q] <= '9') ++q;
+                size_t maj_e = q;
+                size_t min_b = q;
+                size_t min_e = q;
+                if (q < nv && vis[q] == '.') {
+                    ++q;
+                    min_b = q;
+                    while (q < nv && vis[q] >= '0' && vis[q] <= '9') ++q;
+                    min_e = q;
+                }
+                uint64_t maj_v = a770_meta_decimal_field(vis, maj_b, maj_e);
+                uint64_t min_v = a770_meta_decimal_field(vis, min_b, min_e);
+                uint64_t v = maj_v * 10ULL + min_v;
+                ver = (v <= 2147483647ULL) ? static_cast<int32_t>(v) : 0;
+            }
+            break;
+        }
+        search = p + 1;
+    }
+
+    // First _TARGET: (?<!\S)\.target(?=[\s,;\0]|\Z), first only; then _TARGET_PREFIX at end
+    search = 0;
+    while (search + 7 <= nv) {
+        size_t p = vis.find(".target", search);
+        if (p == std::string::npos) break;
+        bool prev_ok = (p == 0) || a770_meta_ws(vis[p - 1]);
+        size_t after = p + 7;
+        bool next_ok = (after == nv) || a770_meta_dir_next(vis[after]);
+        if (prev_ok && next_ok) {
+            size_t q = after;
+            while (q < nv && (vis[q] == ' ' || vis[q] == '\t')) ++q;
+            if (q + 3 <= nv && vis.compare(q, 3, "sm_") == 0) {
+                size_t sm_pos = q;
+                size_t digits_b = q + 3;
+                size_t digits_e = digits_b;
+                while (digits_e < nv && vis[digits_e] >= '0' && vis[digits_e] <= '9') ++digits_e;
+                if (digits_e > digits_b && (sm_pos - p) <= 64) {
+                    uint64_t av = a770_meta_decimal_field(vis, digits_b, digits_e);
+                    arch = (av <= 2147483647ULL) ? static_cast<int32_t>(av) : 0;
+                }
+            }
+            break;
+        }
+        search = p + 1;
+    }
+
+    out_ver = ver;
+    out_arch = arch;
+}
+
+} // namespace
+
+extern "C" A770_PTX_API int a770_ptx_parse_metadata(
+    const char* ptx_text, size_t ptx_len,
+    int32_t* out_ptx_version, int32_t* out_target_arch)
+{
+    if (!ptx_text || !out_ptx_version || !out_target_arch) return 1;
+    int32_t ver = 0, arch = 0;
+    try {
+        a770_parse_ptx_meta_impl(ptx_text, ptx_len, ver, arch);
+    } catch (...) {
+        return 1;
+    }
+    *out_ptx_version = ver;
+    *out_target_arch = arch;
+    return 0;
+}
+
+extern "C" A770_PTX_API int a770_test_select_ptx_entry_v1(
+    const int32_t* archs, const int32_t* ptx_vers, size_t n, int32_t target_sm,
+    int64_t* out_index, int32_t* out_match_kind)
+{
+    if (!out_index || !out_match_kind) return 1;
+    if (target_sm < 30 || n > 1000000u) return 1;
+    if (n == 0) {
+        *out_index = -1;
+        *out_match_kind = 0;
+        return 0;
+    }
+    if (!archs || !ptx_vers) return 1;
+    for (size_t i = 0; i < n; ++i) {
+        if (archs[i] < 0 || ptx_vers[i] < 0) return 1;
+    }
+    try {
+        std::vector<a770::FatbinPtxEntry> vec;
+        vec.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            a770::FatbinPtxEntry e;
+            e.arch = static_cast<uint32_t>(archs[i]);
+            e.ptx_ver = static_cast<uint32_t>(ptx_vers[i]);
+            vec.push_back(std::move(e));
+        }
+        const a770::FatbinPtxEntry* chosen = a770::select_best_ptx_entry(vec, static_cast<int>(target_sm));
+        if (!chosen) return 1;
+        const int64_t idx = static_cast<int64_t>(chosen - vec.data());
+        const uint32_t ca = chosen->arch;
+        int32_t mk = 5;
+        if (ca == static_cast<uint32_t>(target_sm)) mk = 1;
+        else if (ca == 0) mk = 4;
+        else if (ca < static_cast<uint32_t>(target_sm)) mk = 2;
+        else mk = 3;
+        *out_index = idx;
+        *out_match_kind = mk;
+        return 0;
+    } catch (...) {
+        return 1;
+    }
 }

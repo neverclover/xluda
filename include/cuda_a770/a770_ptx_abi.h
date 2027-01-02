@@ -182,6 +182,27 @@ A770_PTX_API int a770_ptx_compute_cache_key_sha256(
     const char* source_sha256, int32_t target_sm, const char* compiler_fp, const char* driver_fp,
     int32_t cache_version, const char* extra_salt, char* out65, size_t cap);
 
+/* P1.3b explicit-target entries. target_sm == 0 resolves legacy effective PTX target once.
+ * Legacy entry points above delegate with target_sm = 0 and keep identical behavior/keys. */
+A770_PTX_API int a770_fatbin_extract_ptx_for_target(
+    const void* image, size_t image_size, int32_t target_sm,
+    char** out_ptx, size_t* out_ptx_len, int* out_has_sass_only,
+    char* err_buf, size_t err_buf_size);
+A770_PTX_API int a770_ptx_compile_image_for_target(
+    const void* image, size_t image_size, const char* device_name,
+    int is_opencl_source, const char* extra_options, int32_t target_sm,
+    a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size, int flags);
+A770_PTX_API int a770_ptx_compile_single_entry_for_target(
+    const char* ptx_text, size_t ptx_len, const char* entry_name,
+    const char* device_name, const char* extra_options, int32_t target_sm,
+    a770_compiled_module_t* out_mod, char* err_buf, size_t err_buf_size, int flags);
+A770_PTX_API int a770_ptx_parse_metadata(
+    const char* ptx_text, size_t ptx_len,
+    int32_t* out_ptx_version, int32_t* out_target_arch);
+A770_PTX_API int a770_test_select_ptx_entry_v1(
+    const int32_t* archs, const int32_t* ptx_vers, size_t n, int32_t target_sm,
+    int64_t* out_index, int32_t* out_match_kind);
+
 #ifdef __cplusplus
 }
 #endif

@@ -650,7 +650,8 @@ class TestIhCppAbiDiff(unittest.TestCase):
     def test_16_nvcuda_retry_and_710_mapping_source_guard(self):
         src = (ROOT / "src/nvcuda/nvcuda.cpp").read_text(encoding="utf-8")
         self.assertTrue("run_module_load_with_retry" in src)
-        self.assertTrue("a770_ptx_compile_image_ex" in src and "a770_ptx_compile_single_entry_ex" in src)
+        self.assertTrue("a770_ptx_compile_image_for_target" in src and "a770_ptx_compile_single_entry_for_target" in src)
+        self.assertTrue(hasattr(self.ptx, "a770_ptx_compile_image_ex") and hasattr(self.ptx, "a770_ptx_compile_single_entry_ex"))
         self.assertTrue("a770_module_create_from_binary_ex" in src)
         i_map = src.find("CUresult map_core_err(int rc)")
         self.assertGreater(i_map, 0)

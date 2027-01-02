@@ -1,4 +1,8 @@
 #include "cuda_a770/cuda_types.h"
+#include "cuda_a770/target_sm_abi.h"
+
+static_assert(sizeof(cudaLaunchAttribute_a770) == 72, "launch attr size");
+static_assert(offsetof(cudaLaunchAttribute_a770, val) == 8, "launch attr val offset");
 #include "cuda_a770/compute_cap.h"
 #include "cuda_a770/a770_core_abi.h"
 #include "cuda_a770/a770_log.h"
@@ -1401,6 +1405,7 @@ cudaError_t cudaLaunchKernel(const void* func, dim3_a770 gridDim, dim3_a770 bloc
     CUfunction cu_fn = nullptr;
     cudaError_t e = resolve_function(func, &cu_fn);
     if (e != cudaSuccess) return e;
+    if (sharedMem > 0xFFFFFFFFull) return set_err(cudaErrorInvalidValue);
     return map_cu(cuLaunchKernel(
         cu_fn,
         gridDim.x, gridDim.y, gridDim.z,
@@ -1411,6 +1416,8 @@ cudaError_t cudaLaunchKernel(const void* func, dim3_a770 gridDim, dim3_a770 bloc
 
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_a770* config, const void* func, void** args) {
     if (!config) return set_err(cudaErrorInvalidValue);
+    const int arc = a770_inline_validate_launch_attrs(config->attrs, config->numAttrs, nullptr);
+    if (arc != 0) return map_cu(static_cast<CUresult>(arc));
     return cudaLaunchKernel(func, config->gridDim, config->blockDim, args, config->dynamicSmemBytes, config->stream);
 }
 
