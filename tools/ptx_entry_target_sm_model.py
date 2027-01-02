@@ -2,6 +2,10 @@
 
 Inputs are snapshots supplied by the caller. No process, environment, driver or
 thread state is read. The fatbin ranking arch can differ from the PTX directive.
+
+Use resolve_target_from_snapshot, parse_ptx_meta_fields, function_attribute_read_v1
+and validate_*_spec for the C++ contract. The earlier policy, text and strict
+measurement helpers remain available to callers of the original model.
 """
 
 import re
@@ -9,6 +13,9 @@ from copy import deepcopy
 
 
 SUPPORTED_TARGET_SM = (61, 70, 75, 80, 86, 87, 89, 90)
+MATCH_KIND_CODES = {"exact": 1, "below": 2, "above": 3, "arch0": 4, "fallback_first": 5}
+_INT32_MAX = (1 << 31) - 1
+_UINT32_MAX = (1 << 32) - 1
 
 
 def design_schema_version() -> str:
@@ -21,8 +28,48 @@ def _integer(value, name: str, minimum: int = 0) -> int:
     return int(value)
 
 
+def _bounded(value, name: str, minimum: int, maximum: int) -> int:
+    value = _integer(value, name, minimum)
+    if value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return value
+
+
+def resolve_target_from_snapshot(
+    explicit_sm, has_explicit, env_sm, has_env, tls_sm, has_tls, cc_sm,
+) -> tuple[int, int]:
+    """Model a770_target_resolve_sm_pure. ValueError maps to status 1, no writes.
+
+    Flags are plain integer bits. Validate both active bounded inputs before
+    arbitration. Parsed env and positive effective CC bypass the policy table
+    and the 30..120 check. Inactive explicit and TLS slots are ignored.
+    """
+    for flag in (has_explicit, has_env, has_tls):
+        if type(flag) is not int or flag not in (0, 1):
+            raise ValueError("presence flags must be integer 0 or 1")
+    if isinstance(env_sm, bool) or not isinstance(env_sm, int):
+        raise ValueError("env_sm must be a non-bool int")
+    cc_sm = _integer(cc_sm, "cc_sm", 1)
+    if has_explicit:
+        explicit_sm = _bounded(explicit_sm, "explicit_sm", 30, 120)
+    if has_tls:
+        tls_sm = _bounded(tls_sm, "tls_sm", 30, 120)
+    if has_explicit:
+        return explicit_sm, 1
+    if has_env:
+        return int(env_sm), 2
+    if has_tls:
+        return tls_sm, 3
+    return cc_sm, 4
+
+
 def select_ptx_entry(entries: list[dict], target_sm: int) -> dict | None:
-    """Mirror select_best_ptx_entry. A tie keeps the first input, ignoring id."""
+    """Mirror select_best_ptx_entry. A tie keeps the first input, ignoring id.
+
+    selected_arch is the ranking field entry_arch. Get the text architecture
+    separately from parse_ptx_meta_fields(entry_text)[1]. MATCH_KIND_CODES maps
+    match_kind to a770_test_select_ptx_entry_v1, whose empty result is (-1, 0).
+    """
     target_sm = _integer(target_sm, "target_sm", 30)
     if not isinstance(entries, list):
         raise ValueError("entries must be a list")
@@ -77,15 +124,19 @@ def _mask_ptx(match: re.Match) -> str:
     return "\n" if "\n" in text or "\r" in text else " "
 
 
+def _visible_ptx(ptx_text: str) -> str:
+    if not isinstance(ptx_text, str):
+        raise ValueError("ptx_text must be a str")
+    return _HIDDEN.sub(_mask_ptx, ptx_text.removeprefix("\ufeff").partition("\0")[0])
+
+
 def parse_ptx_metadata(ptx_text: str) -> dict:
-    """Read the first version and only the first operand of the first .target.
+    """Original strict text API, requiring a complete version and sm_N token.
 
     Preserve numeric spelling in version_text and the sm_ prefix in target_text.
     Invalid or missing fields are independently unavailable.
     """
-    if not isinstance(ptx_text, str):
-        raise ValueError("ptx_text must be a str")
-    text = _HIDDEN.sub(_mask_ptx, ptx_text.removeprefix("\ufeff"))
+    text = _visible_ptx(ptx_text)
     version = _VERSION.search(text)
     directive = _TARGET.search(text)
     target = _SM.match(text, directive.end()) if directive else None
@@ -108,6 +159,41 @@ def parse_ptx_metadata(ptx_text: str) -> dict:
         "target_arch": target_arch,
         "target_text": target_text,
     }
+
+
+_VERSION_DIRECTIVE = re.compile(r"(?<!\S)\.version(?=[\s,;]|\Z)")
+_VERSION_FIELDS = re.compile(r"[ \t]+([0-9]+)(?:\.([0-9]*))?")
+_TARGET_PREFIX = re.compile(r"[ \t]+sm_([0-9]+)")
+
+
+def _decimal_field(digits: str) -> int:
+    # Reject oversized fields before conversion, including on very long lines.
+    digits = digits.lstrip("0") or "0"
+    return int(digits) if len(digits) <= 10 else _INT32_MAX + 1
+
+
+def parse_ptx_meta_fields(ptx_text: str) -> tuple[int, int]:
+    """Model a770_ptx_parse_metadata on the selected PTX body.
+
+    Ignore comments, quoted strings and bytes after NUL. Use the first visible
+    directive of each kind. As in fatbin_parser.cpp, major*10+minor gives 85
+    for 8.5 and 102 for 10.02. Missing minor means zero. The first same-line
+    target operand must start with sm_ within 64 bytes of .target. Its decimal
+    prefix gives 90 for sm_90a. Missing or unrepresentable int32 fields give 0.
+    """
+    text = _visible_ptx(ptx_text)
+    version = arch = 0
+    directive = _VERSION_DIRECTIVE.search(text)
+    if directive:
+        fields = _VERSION_FIELDS.match(text, directive.end())
+        if fields:
+            version = _decimal_field(fields[1]) * 10 + _decimal_field(fields[2] or "")
+    directive = _TARGET.search(text)
+    if directive:
+        operand = _TARGET_PREFIX.match(text, directive.end())
+        if operand and operand.start(1) - len("sm_") - directive.start() <= 64:
+            arch = _decimal_field(operand[1])
+    return (version if version <= _INT32_MAX else 0, arch if arch <= _INT32_MAX else 0)
 
 
 def _validate_target(value, name: str) -> None:
@@ -147,6 +233,9 @@ def resolve_module_target(
     legacy_auto_profile_sm=None,
 ) -> dict:
     """Resolve explicit_arg > user_env > tls_context > module_rule > policy_default.
+
+    This is the original eight-target policy model. C++ v1 has no rules or
+    policy default. Use resolve_target_from_snapshot for its four sources.
 
     Validate all non-None candidates, the required device CC and every rule
     target (even disabled or shadowed ones) before selection. Invalid inputs
@@ -201,7 +290,11 @@ def resolve_module_target(
 
 
 def function_attribute_read(attrib: int, info: dict) -> dict:
-    """Model strict get semantics. Missing measurements give NOT_SUPPORTED."""
+    """Original strict measurements API. local_bytes already includes spill.
+
+    A missing measurement gives 801, an invalid int or range gives 1.
+    Use function_attribute_read_v1 for cuFuncGetAttribute's compatibility values.
+    """
     if not isinstance(info, dict):
         raise ValueError("info must be a dict")
     if isinstance(attrib, bool) or not isinstance(attrib, int) or not 0 <= attrib <= 9:
@@ -221,4 +314,105 @@ def function_attribute_read(attrib: int, info: dict) -> dict:
     value = values[attrib]
     if value is None:
         return {"ok": False, "error_code": 801, "value": None}
+    low, high = (-1, 100) if attrib == 9 else (0, _INT32_MAX)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        return {"ok": False, "error_code": 1, "value": None}
     return {"ok": True, "error_code": 0, "value": value}
+
+
+def function_attribute_read_v1(attrib: int, info: dict) -> dict:
+    """cuFuncGetAttribute after handle validation and any required compilation.
+
+    Use NvcudaFunction field names and the module's selected_ptx_version.
+    Model the Windows uint32 sum and int cast for private plus spill bytes.
+    """
+    if not isinstance(info, dict):
+        raise ValueError("info must be a dict")
+    if isinstance(attrib, bool) or not isinstance(attrib, int) or not 0 <= attrib <= 9:
+        return {"ok": False, "error_code": 1, "value": None}
+
+    def field(key):
+        return _bounded(info.get(key, 0), key, 0, _UINT32_MAX)
+
+    if attrib == 0:
+        value = field("max_wg_size") or 1024
+    elif attrib == 1:
+        value = field("local_mem_bytes")
+    elif attrib == 3:
+        value = field("private_mem_bytes") + field("spill_mem_bytes")
+    elif attrib == 5:
+        value = field("selected_ptx_version") or 80
+    elif attrib == 8:
+        value = field("max_dynamic_smem")
+    elif attrib == 9:
+        value = _bounded(info.get("preferred_smem_carveout", -1), "carveout", -1, 100)
+    else:
+        value = {2: 0, 4: 32, 6: 86, 7: 0}[attrib]
+    value &= _UINT32_MAX
+    if value > _INT32_MAX:
+        value -= 1 << 32
+    return {"ok": True, "error_code": 0, "value": value}
+
+
+def validate_slm_spec(static_slm: int, dyn_smem: int, max_dynamic_smem: int, hw_slm: int) -> int:
+    """a770_target_validate_launch_slm_pure with uint32 inputs and widened sum."""
+    for name, value in (("static_slm", static_slm), ("dyn_smem", dyn_smem),
+                        ("max_dynamic_smem", max_dynamic_smem), ("hw_slm", hw_slm)):
+        _bounded(value, name, 0, _UINT32_MAX)
+    return int(static_slm > hw_slm or dyn_smem > max_dynamic_smem or static_slm + dyn_smem > hw_slm)
+
+
+def validate_launch_attrs_spec(
+    items: list[dict] | None, num_attrs: int, hint_out: list[int] | None = None,
+) -> int:
+    """Model a770_inline_validate_launch_attrs and its two-argument pure export.
+
+    The first num_attrs rows describe 72-byte records. Bad Python types,
+    including bool or non-int ids, and unencodable values raise ValueError.
+    Only success writes hint_out[0] (appending if empty), even for count zero.
+    Hint ids are {1, 8, 14}. A trivial cluster is equivalent and counts as zero.
+    Any error, including 1 or 801 after earlier hints, leaves hint_out intact.
+    """
+    num_attrs = _integer(num_attrs, "num_attrs")
+    if hint_out is not None and not isinstance(hint_out, list):
+        raise ValueError("hint_out must be a list or None")
+    if items is not None and not isinstance(items, list):
+        raise ValueError("items must be a list or None")
+    if num_attrs == 0:
+        if hint_out is not None:
+            hint_out[:1] = [0]
+        return 0
+    if num_attrs > 32 or items is None:
+        return 1
+    if len(items) < num_attrs:
+        raise ValueError("too few launch attribute records")
+
+    hints = 0
+    for i in range(num_attrs):
+        item = items[i]
+        if not isinstance(item, dict):
+            raise ValueError("each launch attribute must be a dict")
+        kind = item.get("id")
+        if isinstance(kind, bool) or not isinstance(kind, int):
+            raise ValueError("id must be a non-bool int")
+        i0 = _bounded(item.get("i0", 0), "i0", -(1 << 31), _INT32_MAX)
+        xyz = tuple(_bounded(item.get(key, 0), key, 0, _UINT32_MAX) for key in ("u0", "u1", "u2"))
+        if kind == 0:
+            continue
+        if kind in (1, 8, 14):
+            if kind == 14 and not -1 <= i0 <= 100:
+                return 1
+            hints += 1
+        elif kind == 4:
+            if 0 in xyz:
+                return 1
+            if xyz != (1, 1, 1):
+                return 801
+        elif 0 <= kind <= 14:
+            return 801
+        else:
+            return 1
+
+    if hint_out is not None:
+        hint_out[:1] = [hints]
+    return 0
