@@ -3,6 +3,8 @@
 Use compute_get_value and compute_set_value to evaluate attributes in isolation.
 The check_func_*_entry wrappers also model validation order and whether a call
 writes the output or applies a setting. No call changes the supplied properties.
+Pass actual bool values for handle_valid and pi_is_none. A True pi_is_none
+means the output pointer is NULL. On failure out_written is always False.
 
 Supply the kernel's real metadata, including the selected PTX .target or device
 binary architecture for binary_version and the current or initial dynamic SLM
@@ -16,9 +18,23 @@ Malformed Python inputs, such as a string in a numeric field, raise ValueError.
 
 >>> check_func_entry(True, False, ATTR_PTX_VERSION, {"ptx_major": 8, "ptx_minor": 5})
 {'return_code': 0, 'out_written': True, 'value': 85}
->>> compute_set_value(ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES, 768,
-...                   static_slm_bytes=256, hw_slm_bytes=1024)
+
+To model a dynamic SLM opt-in, copy applied_value into the caller's properties
+only after a successful set. Each get reads the current limit.
+
+>>> props = {"max_dynamic_smem_bytes": 256}
+>>> attr = ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES
+>>> result = compute_set_value(attr, 768, static_slm_bytes=256, hw_slm_bytes=1024)
+>>> result
 {'ok': True, 'error_code': 0, 'applied_value': 768}
+>>> if result["ok"]:
+...     props["max_dynamic_smem_bytes"] = result["applied_value"]
+>>> check_func_entry(True, False, attr, props)
+{'return_code': 0, 'out_written': True, 'value': 768}
+
+Run the CPU tests, including the fixed-seed randomized checks, from the repo root.
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_cu_func_attr_policy.py" -v
 """
 
 CUDA_SUCCESS = 0
@@ -137,7 +153,7 @@ def compute_set_value(
 
 
 def _check_handle(handle_valid: bool) -> bool:
-    if not isinstance(handle_valid, bool):
+    if type(handle_valid) is not bool:
         raise ValueError("handle_valid must be a bool")
     return handle_valid
 
@@ -148,7 +164,7 @@ def check_func_entry(handle_valid: bool, pi_is_none: bool | None, attrib, props:
     pi_is_none is a strict bool. True represents a NULL pointer. Passing None
     as the flag itself raises ValueError. Only a successful get writes *pi.
     """
-    if not isinstance(pi_is_none, bool):
+    if type(pi_is_none) is not bool:
         raise ValueError("pi_is_none must be a bool")
     if pi_is_none:
         return {"return_code": CUDA_ERROR_INVALID_VALUE, "out_written": False}
