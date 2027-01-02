@@ -1,8 +1,10 @@
 """CPU-only contract tests for the VMM access window oracle."""
 
 import importlib.util
+import random
 import unittest
 from copy import deepcopy
+from itertools import permutations
 from pathlib import Path
 
 
@@ -10,6 +12,8 @@ TARGET = Path(__file__).resolve().parents[2] / "tools/vmem_access_window_model.p
 spec = importlib.util.spec_from_file_location("vmem_access_window_model", TARGET)
 model = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(model)
+
+PAGE_SIZE = 4096
 
 
 def segment(start, size, handle="a", access=3):
@@ -268,6 +272,149 @@ class TestSetAccess(unittest.TestCase):
             result["mappings"][0]["access"] = 0
             result["mappings"].clear()
             self.assertEqual(state, before)
+
+
+class TestAccessBoundaries(unittest.TestCase):
+    def test_invalid_device_also_reports_mismatch_with_valid_target(self):
+        errors = model.validate_access_desc([desc(-1)], expected_device=0)
+        self.assertIn("invalid device", " ".join(errors))
+        self.assertIn("device_mismatch", " ".join(errors))
+
+    def test_mismatch_requires_a_supplied_device_and_valid_target(self):
+        for entry, target in (({"flags": 1}, 0), (desc(1), -1), (desc(2), False)):
+            with self.subTest(entry=entry, target=target):
+                errors = model.validate_access_desc([entry], expected_device=target)
+                self.assertTrue(errors)
+                self.assertFalse(any("device_mismatch" in error for error in errors))
+
+    def test_partial_unmap_keeps_changed_permissions_on_both_sides(self):
+        page = PAGE_SIZE
+        for flags in (0, 1, 3):
+            with self.subTest(flags=flags):
+                original = 0 if flags == 3 else 3
+                state = [segment(0, 7 * page, "chunk", original)]
+                protected = model.set_access(
+                    state, page, 5 * page, [desc(0, flags)], expected_device=0,
+                    supported=True, page_alignment=page,
+                )["mappings"]
+                before = deepcopy(protected)
+                remaining = model.unmap_range(protected, 3 * page, page)["mappings"]
+                self.assertEqual(remaining, [
+                    segment(0, page, "chunk", original),
+                    segment(page, 2 * page, "chunk", flags),
+                    segment(4 * page, 2 * page, "chunk", flags),
+                    segment(6 * page, page, "chunk", original),
+                ])
+                self.assertEqual(protected, before)
+
+    def test_target_flags_are_independent_of_descriptor_order(self):
+        permissions = {0: 1, 2: 3, 7: 0}
+        entries = [desc(device, flags) for device, flags in permissions.items()]
+        state = [segment(0, PAGE_SIZE), segment(PAGE_SIZE, PAGE_SIZE, "b", 0)]
+        for order in permutations(entries):
+            for device, flags in permissions.items():
+                with self.subTest(order=order, device=device):
+                    result = model.set_access(
+                        state, 0, 2 * PAGE_SIZE, list(order), expected_device=device,
+                        supported=True, page_alignment=PAGE_SIZE,
+                    )
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["effective_flags"], flags)
+                    self.assertEqual(result["mappings"], [
+                        segment(0, PAGE_SIZE, "a", flags),
+                        segment(PAGE_SIZE, PAGE_SIZE, "b", flags),
+                    ])
+
+    def test_page_alignment_requires_a_positive_integer_in_both_modes(self):
+        state = [segment(0, PAGE_SIZE)]
+        for alignment in (0, -1, -4096, False, True, 0.5, 4096.0, "4096", None):
+            for supported in (False, True):
+                with self.subTest(alignment=alignment, supported=supported):
+                    with self.assertRaises(ValueError):
+                        model.set_access(
+                            state, 0, PAGE_SIZE, [desc()], expected_device=0,
+                            supported=supported, page_alignment=alignment,
+                        )
+                    self.assertEqual(state, [segment(0, PAGE_SIZE)])
+
+
+class TestPageSequences(unittest.TestCase):
+    def assert_page_layout(self, mappings, covered, by_page, context):
+        actual = {}
+        previous_end = 0
+        previous_attributes = None
+        for mapping in mappings:
+            start, size = mapping["start"], mapping["size"]
+            attributes = (mapping["handle"], mapping["access"])
+            self.assertGreater(size, 0, context)
+            self.assertEqual(start % PAGE_SIZE, 0, context)
+            self.assertEqual(size % PAGE_SIZE, 0, context)
+            self.assertGreaterEqual(start, previous_end, context)
+            if start == previous_end:
+                self.assertNotEqual(attributes, previous_attributes, context)
+            previous_end = start + size
+            previous_attributes = attributes
+            for page in range(start // PAGE_SIZE, previous_end // PAGE_SIZE):
+                actual[page] = attributes
+        self.assertEqual(set(actual), covered, context)
+        self.assertEqual(actual, by_page, context)
+
+    def test_random_map_unmap_and_access_against_page_sets(self):
+        rng = random.Random(20270102)
+        arena = set(range(32))
+        covered = set()
+        by_page = {}
+        state = []
+        exercised = set()
+        for step in range(1000):
+            actions = ["unmap", "set_access"] if covered else []
+            if covered != arena:
+                actions.append("map")
+            action = rng.choice(actions)
+            exercised.add(action)
+
+            # Choose a legal window using only the reference pages. An unmap
+            # must stop at a change of handle or permission, even without a gap.
+            candidates = arena - covered if action == "map" else covered
+            first = rng.choice(sorted(candidates))
+            limit = first + 1
+            while limit in candidates:
+                if action == "unmap" and by_page[limit] != by_page[first]:
+                    break
+                limit += 1
+            stop = rng.randint(first + 1, limit)
+            pages = set(range(first, stop))
+            base, size = first * PAGE_SIZE, (stop - first) * PAGE_SIZE
+            context = f"step {step}, {action} on pages [{first}, {stop})"
+            before = deepcopy(state)
+            if action == "map":
+                handle = rng.choice(("a", "b", "c"))
+                writable = rng.choice((False, True))
+                result = model.map_range(state, base, size, PAGE_SIZE, handle, writable)
+                covered |= pages
+                for page in pages:
+                    by_page[page] = (handle, 3 if writable else 0)
+            elif action == "unmap":
+                result = model.unmap_range(state, base, size)
+                covered -= pages
+                for page in pages:
+                    del by_page[page]
+            else:
+                flags = rng.choice((0, 1, 3))
+                result = model.set_access(
+                    state, base, size, [desc(0, flags)], expected_device=0,
+                    supported=True, page_alignment=PAGE_SIZE,
+                )
+                self.assertTrue(result["ok"], context)
+                self.assertEqual(result["error_code"], 0, context)
+                self.assertEqual(result["effective_flags"], flags, context)
+                for page in pages:
+                    by_page[page] = (by_page[page][0], flags)
+
+            self.assertEqual(state, before, context)
+            state = result["mappings"]
+            self.assert_page_layout(state, covered, by_page, context)
+        self.assertEqual(exercised, {"map", "unmap", "set_access"})
 
 
 if __name__ == "__main__":

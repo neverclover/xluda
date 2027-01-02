@@ -11,12 +11,16 @@ of the first and last. Even a one-byte gap is invalid. Access changes default
 to byte alignment. Pass page_alignment=4096 to require 4 KiB boundaries.
 
 validate_access_desc can check every entry against one expected device.
+A supplied device ID can be both invalid and a mismatch with a valid target.
 set_access validates the whole list and then selects the requested device
 from it, so other devices may have different flags. Conflicting permissions
 for the selected device are ambiguous and rejected. Invalid requests raise
 ValueError before the support check. A valid request returns error 801 unless
 supported=True explicitly enables simulated changes for an expected_device.
 
+Run the following example in a Python session at the repository root.
+
+    >>> from tools.vmem_access_window_model import map_range, unmap_range, set_access, PROT_READ
     >>> state = map_range([], 0, 8192, 4096, "chunk")["mappings"]
     >>> descs = [{"device": 0, "flags": PROT_READ}]
     >>> set_access(state, 0, 4096, descs)["error_code"]
@@ -26,6 +30,13 @@ supported=True explicitly enables simulated changes for an expected_device.
     [1, 3]
     >>> unmap_range(result["mappings"], 0, 4096)["mappings"]
     [{'start': 4096, 'size': 4096, 'handle': 'chunk', 'access': 3}]
+
+Run the CPU tests from the repository root. The fixed seed 20270102 reproduces
+1,000 operations on 32 pages of 4 KiB each. Every step checks coverage against
+a set of page numbers, verifies each page's handle and permissions, and checks
+that adjacent compatible segments have merged.
+
+    python -B -X utf8 -m unittest discover -s tests/runtime_reliability -p "test_vmem_access_window_model.py" -v
 """
 
 from copy import deepcopy
@@ -60,7 +71,8 @@ def validate_access_desc(
         return ["descs empty"]
 
     errors = []
-    if expected_device is not None and not _integer(expected_device):
+    check_device = _integer(expected_device)
+    if expected_device is not None and not check_device:
         errors.append("invalid expected_device")
     for index, desc in enumerate(descs):
         label = f"descs[{index}]"
@@ -69,9 +81,11 @@ def validate_access_desc(
             continue
         if desc.keys() != {"device", "flags"}:
             errors.append(f"{label} requires exactly device and flags")
-        if not _integer(desc.get("device")):
+        device = desc.get("device")
+        valid_device = _integer(device)
+        if not valid_device:
             errors.append(f"{label} invalid device")
-        elif expected_device is not None and desc["device"] != expected_device:
+        if check_device and "device" in desc and (not valid_device or device != expected_device):
             errors.append(f"{label} device_mismatch")
         if not _valid_flags(desc.get("flags")):
             errors.append(f"{label} invalid flags")
